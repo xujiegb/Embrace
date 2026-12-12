@@ -77,7 +77,7 @@ impl Embrace {
 
     fn draft_actions(&mut self, ui: &mut Ui) {
         let lang = self.state.language;
-        if self.policy_editor.as_ref().is_some_and(|(page, text)| self.draft.policy_json(*page).ok().as_deref() != Some(text.as_str())) {
+        if self.policy_pending() {
             ui.label(lang.text("Keep or reset pending policy edits before saving the workspace.", "请先提交或重置策略编辑器中的修改，再保存工作区。"));
             return;
         }
@@ -871,22 +871,49 @@ impl Embrace {
         self.draft_actions(ui);
     }
 
-    fn policy_page(&mut self, ui: &mut Ui, page: PolicyPage) {
+    fn policy_pending(&self) -> bool {
+        self.policy_editor.as_ref().is_some_and(|(page, text)| {
+            self.draft.policy_json(*page).ok().as_deref() != Some(text.as_str())
+        })
+    }
+
+    fn policy_page(&mut self, ui: &mut Ui, section: PolicyPage) {
         let lang = self.state.language;
+        let bundle = self.policy_editor.as_ref().is_some_and(|(page, _)| *page == PolicyPage::Bundle);
+        let mut page = if bundle { PolicyPage::Bundle } else { section };
+        let pending = self.policy_pending();
         ui.label(RichText::new(lang.text(
             "Native JSON draft editor. Only a small supported subset is accepted; no Core validation or network changes.",
             "原生 JSON 草稿编辑器。仅接受已支持的部分字段，不执行 Core 校验或网络变更。",
         )).weak());
-        ui.label(page.key());
-        if self.policy_editor.as_ref().is_none_or(|(current, _)| *current != page) {
-            if let Some((other, text)) = &self.policy_editor
-                && self.draft.policy_json(*other).ok().as_deref() != Some(text.as_str()) {
-                ui.label(format!("{}: {}", lang.text("Uncommitted editor", "未提交的编辑器"), other.key()));
-                if ui.button(lang.text("Discard previous editor and open this section", "放弃上个编辑器并打开此项")).clicked() {
-                    self.policy_editor = None;
-                }
-                return;
+        if self.policy_editor.as_ref().is_some_and(|(current, _)| *current != page) && pending {
+            ui.label(lang.text(
+                "Another policy section has uncommitted changes. Return to it or discard its edits.",
+                "另一个策略编辑器有未提交的修改。请返回该编辑器，或放弃其中的修改。",
+            ));
+            if ui.button(lang.text("Discard previous editor and open this section", "放弃上个编辑器并打开此项")).clicked() {
+                self.policy_editor = None;
+                self.policy_message = None;
             }
+            return;
+        }
+        let switch_label = if bundle {
+            lang.text("Edit this section only", "仅编辑此部分")
+        } else {
+            lang.text("Edit DNS, routing and rule sets together", "一起编辑 DNS、路由和规则集")
+        };
+        if ui.add_enabled(!pending, egui::Button::new(switch_label)).clicked() {
+            page = if bundle { section } else { PolicyPage::Bundle };
+            self.policy_message = None;
+        }
+        ui.label(page.key());
+        if page == PolicyPage::Bundle {
+            ui.label(lang.text(
+                "Replace all three policy sections together. Omitted sections are cleared; general settings, outbounds and groups stay unchanged.",
+                "一次替换这三部分策略。省略的部分会清空；常规设置、出站和策略组不变。",
+            ));
+        }
+        if self.policy_editor.as_ref().is_none_or(|(current, _)| *current != page) {
             match self.draft.policy_json(page) {
                 Ok(json) => {
                     self.policy_editor = Some((page, json));
@@ -899,26 +926,36 @@ impl Embrace {
         }
         if let Some((_, text)) = &mut self.policy_editor {
             ui.horizontal_wrapped(|ui| {
-                if ui.button(lang.text("Load example", "载入示例")).clicked() {
+                if ui.add_enabled(!pending, egui::Button::new(lang.text("Load example", "载入示例"))).clicked() {
                     *text = page.example().to_owned();
                     self.policy_message = None;
                 }
+                if ui.add_enabled(!pending, egui::Button::new(lang.text("Copy policy JSON", "复制策略 JSON"))).clicked() {
+                    ui.ctx().copy_text(text.clone());
+                }
                 if ui.button(lang.text("Reset editor to draft", "从草稿重置编辑器")).clicked() {
                     match self.draft.policy_json(page) {
-                        Ok(json) => *text = json,
+                        Ok(json) => {
+                            *text = json;
+                            self.policy_message = None;
+                        }
                         Err(error) => self.policy_message = Some(error),
                     }
                 }
             });
+            // Keep one extra character so oversized ASCII pastes cannot be truncated into valid JSON.
             if ui.add(egui::TextEdit::multiline(text).font(egui::TextStyle::Monospace)
-                .desired_rows(12).desired_width(f32::INFINITY).char_limit(262144)).changed() {
+                .desired_rows(12).desired_width(f32::INFINITY).char_limit(page.max_bytes() + 1)).changed() {
                 self.policy_message = None;
             }
-            if ui.button(lang.text("Keep section in draft", "加入配置草稿")).clicked() {
+            if ui.button(lang.text("Keep policy in draft", "加入配置草稿")).clicked() {
                 match self.draft.replace_policy(page, text) {
                     Ok(()) => {
-                        self.policy_message = Some(lang.text("Section accepted into draft.", "已加入草稿。").to_owned());
-                        self.policy_editor = None;
+                        self.policy_message = Some(lang.text("Policy accepted into draft.", "已加入草稿。").to_owned());
+                        match self.draft.policy_json(page) {
+                            Ok(json) => *text = json,
+                            Err(error) => self.policy_message = Some(error),
+                        }
                         self.changed();
                     }
                     Err(error) => self.policy_message = Some(error),
@@ -1044,5 +1081,26 @@ mod tests {
                 assert!(!output.shapes.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn pending_policy_bundle_remains_open_across_policy_pages() -> Result<(), String> {
+        let mut app = Embrace::default();
+        let ctx = egui::Context::default();
+        let example = PolicyPage::Bundle.example().to_owned();
+        app.policy_editor = Some((PolicyPage::Bundle, example.clone()));
+        assert!(app.policy_pending());
+        for page in [Page::Dns, Page::Routing, Page::RuleSets] {
+            app.state.navigate(page);
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.render(ui));
+            output.textures_delta.clear();
+            assert!(!output.shapes.is_empty());
+            assert!(matches!(&app.policy_editor, Some((PolicyPage::Bundle, raw)) if raw == &example));
+        }
+        // After applying an accepted bundle its canonical representation is not a pending edit.
+        app.draft.replace_policy(PolicyPage::Bundle, &example)?;
+        app.policy_editor = Some((PolicyPage::Bundle, app.draft.policy_json(PolicyPage::Bundle)?));
+        assert!(!app.policy_pending());
+        Ok(())
     }
 }
