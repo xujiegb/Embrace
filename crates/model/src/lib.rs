@@ -3,6 +3,7 @@
 
 pub mod config;
 pub mod outbound;
+pub mod endpoint;
 pub mod credentials;
 pub mod group;
 pub mod policy;

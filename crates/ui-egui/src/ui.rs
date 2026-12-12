@@ -2,6 +2,7 @@ use eframe::egui::{self, Align, Color32, Frame, RichText, Stroke, Ui};
 use embrace_model::config::{Draft, FIELDS, Kind, Section};
 use embrace_model::outbound::{Outbound, Protocol, SsMethod, Transport, TransportKind, Reality, XhttpMode, XhttpVersion, Fingerprint};
 use embrace_model::credentials::SessionCredentials;
+use embrace_model::endpoint::{Endpoint, Peer};
 use embrace_model::group::{Group, GroupKind};
 use embrace_model::policy::PolicyPage;
 use embrace_model::workspace::WorkspaceDraft;
@@ -19,6 +20,9 @@ pub struct Embrace {
     message: Option<String>,
     node_editor: Option<(bool, Outbound)>,
     node_error: Option<String>,
+    endpoint_editor: Option<(bool, Endpoint)>,
+    endpoint_key: Option<(String, String)>,
+    endpoint_error: Option<String>,
     credentials: SessionCredentials,
     credential_editor: Option<(String, String, String, String)>,
     group_editor: Option<(bool, Group)>,
@@ -67,6 +71,9 @@ impl Embrace {
         self.credentials.clear();
         self.credential_editor = None;
         self.node_editor = None;
+        self.endpoint_editor = None;
+        self.endpoint_key = None;
+        self.endpoint_error = None;
         self.group_editor = None;
         self.policy_editor = None;
         self.policy_message = None;
@@ -81,14 +88,14 @@ impl Embrace {
             ui.label(lang.text("Keep or reset pending policy edits before saving the workspace.", "请先提交或重置策略编辑器中的修改，再保存工作区。"));
             return;
         }
-        if self.node_editor.is_some() || self.group_editor.is_some() {
+        if self.node_editor.is_some() || self.group_editor.is_some() || self.endpoint_editor.is_some() {
             ui.label(lang.text(
                 "Keep or cancel pending edits in Nodes before saving or copying the workspace.",
                 "请先在节点页完成或取消正在编辑的内容，再保存或复制工作区。",
             ));
             return;
         }
-        if self.draft.outbounds.entries().iter().any(|entry| entry.protocol.credential_key().is_some()) {
+        if !self.draft.endpoints().is_empty() || self.draft.outbounds.entries().iter().any(|entry| entry.protocol.credential_key().is_some()) {
             ui.label(lang.text("Workspace JSON excludes credentials; it is not a startable configuration.", "工作区 JSON 不含凭据，不能直接用于启动 Core。"));
         }
         match self.draft.native_json() {
@@ -151,6 +158,7 @@ impl Embrace {
             if self.state.page != page {
                 self.settings_section = None;
                 self.credential_editor = None;
+                self.endpoint_key = None;
             }
             self.state.navigate(page);
         }
@@ -305,6 +313,8 @@ impl Embrace {
 
     fn nodes(&mut self, ui: &mut Ui) {
         self.outbound_editor(ui);
+        ui.separator();
+        self.endpoint_editor(ui);
         ui.separator();
         self.group_editor(ui);
         self.draft_actions(ui);
@@ -598,6 +608,129 @@ impl Embrace {
         }
     }
 
+    fn cidr_list(ui: &mut Ui, values: &mut Vec<String>, lang: Language) {
+        let mut remove = None;
+        for (index, value) in values.iter_mut().enumerate() {
+            ui.push_id(index, |ui| {
+                ui.horizontal(|ui| {
+                    ui.text_edit_singleline(value);
+                    if ui.button("−").clicked() { remove = Some(index); }
+                });
+            });
+        }
+        if let Some(index) = remove { values.remove(index); }
+        if ui.button(lang.text("Add CIDR", "添加 CIDR")).clicked() { values.push(String::new()); }
+    }
+
+    fn endpoint_editor(&mut self, ui: &mut Ui) {
+        let lang = self.state.language;
+        ui.label(RichText::new(lang.text("WireGuard / WARP endpoints", "WireGuard / WARP 对等端点")).strong());
+        ui.label(lang.text("Client subset; private keys are session-only. No live tunnel.", "仅客户端配置子集，私钥仅在会话中保存，尚未建立隧道。"));
+        if self.endpoint_editor.is_none() && ui.button(lang.text("Add endpoint", "新增端点")).clicked() {
+            self.endpoint_key = None;
+            self.endpoint_editor = Some((false, Endpoint::default()));
+            self.endpoint_error = None;
+        }
+        let mut edit = None;
+        let mut remove = None;
+        let mut key = None;
+        let mut clear = None;
+        for endpoint in self.draft.endpoints() {
+            ui.push_id(("endpoint", &endpoint.tag), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(if endpoint.name.is_empty() { &endpoint.tag } else { &endpoint.name });
+                    ui.label(if self.credentials.endpoint_ready(endpoint) { lang.text("Key set", "已设置私钥") } else { lang.text("Key missing", "缺少私钥") });
+                    if self.endpoint_editor.is_none() {
+                        if ui.button(lang.text("Edit", "编辑")).clicked() { edit = Some(endpoint.clone()); }
+                        if ui.button(lang.text("Remove", "移除")).clicked() { remove = Some(endpoint.tag.clone()); }
+                        if ui.button(lang.text("Set private key", "设置私钥")).clicked() { key = Some(endpoint.tag.clone()); }
+                        if ui.button(lang.text("Clear private key", "清除私钥")).clicked() { clear = Some(endpoint.tag.clone()); }
+                    }
+                });
+            });
+        }
+        if let Some(tag) = clear {
+            self.credentials.remove(&tag);
+            self.endpoint_key = None;
+        }
+        if let Some(tag) = key { self.endpoint_key = Some((tag, String::new())); }
+        if let Some(endpoint) = edit {
+            self.endpoint_editor = Some((true, endpoint));
+            self.endpoint_key = None;
+        }
+        if let Some(tag) = remove {
+            match self.draft.remove_endpoint(&tag) {
+                Ok(()) => { self.credentials.remove(&tag); self.endpoint_key = None; self.changed(); self.endpoint_error = None; }
+                Err(error) => self.endpoint_error = Some(error),
+            }
+        }
+        if let Some((editing, endpoint)) = &mut self.endpoint_editor {
+            ui.push_id("endpoint-editor", |ui| {
+                ui.label("Tag");
+                ui.add_enabled(!*editing, egui::TextEdit::singleline(&mut endpoint.tag));
+                ui.label(lang.text("Name", "名称"));
+                ui.text_edit_singleline(&mut endpoint.name);
+                ui.label(lang.text("Tunnel addresses", "隧道地址"));
+                ui.push_id("addresses", |ui| Self::cidr_list(ui, &mut endpoint.addresses, lang));
+                let mut mtu = endpoint.mtu.is_some();
+                if ui.checkbox(&mut mtu, "MTU").changed() { endpoint.mtu = mtu.then_some(1408); }
+                if let Some(value) = &mut endpoint.mtu { ui.add(egui::DragValue::new(value).range(576..=65535)); }
+                let mut remove = None;
+                for (index, peer) in endpoint.peers.iter_mut().enumerate() {
+                    ui.push_id(("peer", index), |ui| {
+                        ui.separator();
+                        ui.label(format!("Peer {}", index + 1));
+                        ui.label(lang.text("Public key", "公钥"));
+                        ui.text_edit_singleline(&mut peer.public_key);
+                        ui.label(lang.text("Host", "主机"));
+                        ui.text_edit_singleline(&mut peer.address);
+                        ui.label(lang.text("Port", "端口"));
+                        ui.add(egui::DragValue::new(&mut peer.port).range(1..=65535));
+                        ui.label("Allowed IPs");
+                        Self::cidr_list(ui, &mut peer.allowed_ips, lang);
+                        let mut keepalive = peer.keepalive.is_some();
+                        if ui.checkbox(&mut keepalive, "Keepalive (s)").changed() { peer.keepalive = keepalive.then_some(25); }
+                        if let Some(seconds) = &mut peer.keepalive { ui.add(egui::DragValue::new(seconds)); }
+                        let mut warp = peer.reserved.is_some();
+                        if ui.checkbox(&mut warp, "WARP reserved").changed() { peer.reserved = warp.then_some([0; 3]); }
+                        if let Some(bytes) = &mut peer.reserved {
+                            ui.horizontal(|ui| { for byte in bytes { ui.add(egui::DragValue::new(byte)); } });
+                        }
+                        if ui.button(lang.text("Remove peer", "移除对等节点")).clicked() { remove = Some(index); }
+                    });
+                }
+                if let Some(index) = remove { endpoint.peers.remove(index); }
+                if ui.button(lang.text("Add peer", "新增对等节点")).clicked() {
+                    endpoint.peers.push(Peer { port: 51820, ..Default::default() });
+                }
+            });
+            if ui.button(lang.text("Keep in draft", "加入草稿")).clicked() {
+                match self.draft.save_endpoint(*editing, endpoint.clone()) {
+                    Ok(()) => { self.credentials.remove(&endpoint.tag); self.endpoint_editor = None; self.endpoint_error = None; self.changed(); }
+                    Err(error) => self.endpoint_error = Some(error),
+                }
+            } else if ui.button(lang.text("Cancel", "取消")).clicked() { self.endpoint_editor = None; }
+        }
+        if let Some((tag, input)) = &mut self.endpoint_key {
+            let mut close = false;
+            if let Some(endpoint) = self.draft.endpoints().iter().find(|endpoint| endpoint.tag == *tag) {
+                ui.push_id(("endpoint-key", tag.as_str()), |ui| {
+                    ui.label(lang.text("Session private key", "会话私钥"));
+                    credential_input(ui, input, 64);
+                    if ui.button(lang.text("Keep for this session", "仅本次会话保存")).clicked() {
+                        match self.credentials.set_endpoint(endpoint, std::mem::take(input)) {
+                            Ok(()) => { close = true; self.endpoint_error = None; }
+                            Err(error) => self.endpoint_error = Some(error.into()),
+                        }
+                    }
+                    if ui.button(lang.text("Cancel", "取消")).clicked() { close = true; }
+                });
+            } else { close = true; }
+            if close { self.endpoint_key = None; }
+        }
+        if let Some(error) = &self.endpoint_error { ui.colored_label(ui.visuals().error_fg_color, error); }
+    }
+
     fn group_editor(&mut self, ui: &mut Ui) {
         let lang = self.state.language;
         ui.label(RichText::new(lang.text("Strategy groups", "策略组")).strong());
@@ -647,7 +780,8 @@ impl Embrace {
                 }
                 ui.label(lang.text("Available members", "可用成员"));
                 let candidates = self.draft.outbounds.entries().iter().map(|node| &node.tag)
-                    .chain(self.draft.groups().iter().map(|other| &other.tag));
+                    .chain(self.draft.groups().iter().map(|other| &other.tag))
+                    .chain(self.draft.endpoints().iter().map(|endpoint| &endpoint.tag));
                 for tag in candidates {
                     if tag == &group.tag {
                         continue;

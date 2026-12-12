@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::Value;
-use crate::{Page, group::Group, outbound::Outbounds};
+use crate::{Page, group::Group, outbound::Outbounds, endpoint::Endpoint};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PolicyPage {
@@ -302,7 +302,7 @@ impl Policy {
         }.map_err(|e| e.to_string())
     }
 
-    pub fn replace(&mut self, page: PolicyPage, raw: &str, outbounds: &Outbounds, groups: &[Group]) -> Result<(), String> {
+    pub fn replace(&mut self, page: PolicyPage, raw: &str, outbounds: &Outbounds, groups: &[Group], endpoints: &[Endpoint]) -> Result<(), String> {
         if raw.len() > page.max_bytes() {
             return Err(format!("Policy JSON exceeds the {} KiB editor limit", page.max_bytes() / 1024));
         }
@@ -322,12 +322,12 @@ impl Policy {
                 ..self.clone()
             },
         };
-        candidate.validate(outbounds, groups)?;
+        candidate.validate(outbounds, groups, endpoints)?;
         *self = candidate;
         Ok(())
     }
 
-    pub fn validate(&self, outbounds: &Outbounds, groups: &[Group]) -> Result<(), String> {
+    pub fn validate(&self, outbounds: &Outbounds, groups: &[Group], endpoints: &[Endpoint]) -> Result<(), String> {
         let mut sets = BTreeSet::new();
         for set in &self.rule_sets {
             set.validate()?;
@@ -355,7 +355,7 @@ impl Policy {
             require_tag(resolver, &resolvers, "DNS resolver")?;
         }
         let outbound_tags: BTreeSet<_> = outbounds.entries().iter().map(|node| node.tag.as_str())
-            .chain(groups.iter().map(|group| group.tag.as_str())).collect();
+            .chain(groups.iter().map(|group| group.tag.as_str())).chain(endpoints.iter().map(|endpoint| endpoint.tag.as_str())).collect();
         if let Some(tag) = &self.route.final_outbound {
             require_tag(tag, &outbound_tags, "outbound")?;
         }

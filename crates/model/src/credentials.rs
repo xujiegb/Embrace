@@ -2,7 +2,7 @@
 //! This is not an OS keychain or a memory-locking/zeroization mechanism.
 use std::collections::BTreeMap;
 use serde_json::{Value, json};
-use crate::{outbound::{Outbound, Protocol, SsMethod}, workspace::WorkspaceDraft};
+use crate::{outbound::{Outbound, Protocol, SsMethod}, workspace::WorkspaceDraft, endpoint::{Endpoint, valid_key}};
 
 struct BoundCredential {
     profile: Outbound,
@@ -14,6 +14,7 @@ struct BoundCredential {
 #[derive(Default)]
 pub struct SessionCredentials {
     entries: BTreeMap<String, BoundCredential>,
+    endpoint_keys: BTreeMap<String, (Endpoint, String)>,
 }
 
 fn valid_uuid(value: &str) -> bool {
@@ -37,7 +38,7 @@ fn valid_uuid(value: &str) -> bool {
 
 // Validate fixed-size standard Base64 without allocating decoded secret bytes.
 // The final sextet must have zero unused bits; both padded and unpadded encodings are accepted.
-fn valid_psk(segment: &str, bytes: usize) -> bool {
+pub(crate) fn valid_psk(segment: &str, bytes: usize) -> bool {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let encoded = segment.trim_end_matches('=');
     let padding = segment.len() - encoded.len();
@@ -114,12 +115,25 @@ impl SessionCredentials {
         self.entries.get(&profile.tag).is_some_and(|entry| entry.profile == *profile)
     }
 
+    pub fn set_endpoint(&mut self, endpoint: &Endpoint, private_key: String) -> Result<(), &'static str> {
+        endpoint.native_json()?;
+        if !valid_key(&private_key) { return Err("Invalid WireGuard private key"); }
+        self.endpoint_keys.insert(endpoint.tag.clone(), (endpoint.clone(), private_key));
+        Ok(())
+    }
+
+    pub fn endpoint_ready(&self, endpoint: &Endpoint) -> bool {
+        self.endpoint_keys.get(&endpoint.tag).is_some_and(|(bound, _)| bound == endpoint)
+    }
+
     pub fn remove(&mut self, tag: &str) {
+        self.endpoint_keys.remove(tag);
         self.entries.remove(tag);
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.endpoint_keys.clear();
     }
 
     /// Future Core adapter only: output contains secrets and must not be logged,
@@ -148,6 +162,11 @@ impl SessionCredentials {
         }
         if !entries.is_empty() {
             native["outbound"] = Value::Array(entries);
+        }
+        for (index, endpoint) in draft.endpoints().iter().enumerate() {
+            let (_, key) = self.endpoint_keys.get(&endpoint.tag).filter(|(bound, _)| bound == endpoint)
+                .ok_or_else(|| format!("Session private key missing for {}", endpoint.tag))?;
+            native["endpoints"][index]["settings"]["privateKey"] = json!(key);
         }
         Ok(native)
     }

@@ -2,7 +2,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use crate::outbound::Outbounds;
+use crate::{outbound::Outbounds, endpoint::Endpoint};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,13 +71,17 @@ impl Group {
 
 /// Validate the supported subset's shared namespace and group graph in O(V + E)
 /// graph operations (plus ordered-map lookups). No recursive traversal.
-pub fn validate(outbounds: &Outbounds, groups: &[Group]) -> Result<(), String> {
+pub fn validate(outbounds: &Outbounds, groups: &[Group], endpoints: &[Endpoint]) -> Result<(), String> {
     let mut tags = BTreeSet::new();
     for node in outbounds.entries() {
         node.native_json()?;
         if !tags.insert(node.tag.as_str()) {
             return Err("Duplicate outbound tag".into());
         }
+    }
+    for endpoint in endpoints {
+        endpoint.native_json()?;
+        if !tags.insert(endpoint.tag.as_str()) { return Err("Duplicate endpoint tag".into()); }
     }
     let mut indices = BTreeMap::new();
     for (index, group) in groups.iter().enumerate() {

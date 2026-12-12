@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use crate::{config::Draft, outbound::{Outbound, Outbounds}, group::{self, Group}, policy::{Policy, PolicyPage}};
+use crate::{config::Draft, outbound::{Outbound, Outbounds}, group::{self, Group}, policy::{Policy, PolicyPage}, endpoint::Endpoint};
 
 #[derive(Default)]
 pub struct WorkspaceDraft {
@@ -10,6 +10,7 @@ pub struct WorkspaceDraft {
     pub outbounds: Outbounds,
     groups: Vec<Group>,
     policy: Policy,
+    endpoints: Vec<Endpoint>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -22,6 +23,8 @@ struct Stored {
     groups: Vec<Group>,
     #[serde(default)]
     policy: Policy,
+    #[serde(default)]
+    endpoints: Vec<Endpoint>,
 }
 
 impl WorkspaceDraft {
@@ -33,6 +36,7 @@ impl WorkspaceDraft {
             outbounds: self.outbounds.entries().to_vec(),
             groups: self.groups.clone(),
             policy: self.policy.clone(),
+            endpoints: self.endpoints.clone(),
         }).map_err(|e| e.to_string())
     }
 
@@ -46,6 +50,7 @@ impl WorkspaceDraft {
             outbounds: Outbounds::from_entries(saved.outbounds)?,
             groups: saved.groups,
             policy: saved.policy,
+            endpoints: saved.endpoints,
         };
         draft.native_json()?;
         Ok(draft)
@@ -63,12 +68,15 @@ impl WorkspaceDraft {
             Some(_) => return Err("Duplicate group tag".into()),
             None => return Err("Group no longer exists".into()),
         }
-        group::validate(&self.outbounds, &candidate)?;
+        group::validate(&self.outbounds, &candidate, &self.endpoints)?;
         self.groups = candidate;
         Ok(())
     }
 
     pub fn save_outbound(&mut self, editing: bool, entry: Outbound) -> Result<(), String> {
+        if self.endpoints.iter().any(|endpoint| endpoint.tag == entry.tag) {
+            return Err("Tag already belongs to an endpoint".into());
+        }
         if self.groups.iter().any(|group| group.tag == entry.tag) {
             return Err("Tag already belongs to a strategy group".into());
         }
@@ -88,12 +96,35 @@ impl WorkspaceDraft {
         Ok(())
     }
 
+    pub fn endpoints(&self) -> &[Endpoint] { &self.endpoints }
+
+    pub fn save_endpoint(&mut self, editing: bool, endpoint: Endpoint) -> Result<(), String> {
+        endpoint.native_json()?;
+        if self.outbounds.entries().iter().any(|node| node.tag == endpoint.tag)
+            || self.groups.iter().any(|group| group.tag == endpoint.tag) {
+            return Err("Endpoint tag already exists in outbound namespace".into());
+        }
+        match self.endpoints.iter().position(|item| item.tag == endpoint.tag) {
+            Some(index) if editing => self.endpoints[index] = endpoint,
+            None if !editing => self.endpoints.push(endpoint),
+            Some(_) => return Err("Duplicate endpoint tag".into()),
+            None => return Err("Endpoint no longer exists".into()),
+        }
+        Ok(())
+    }
+
+    pub fn remove_endpoint(&mut self, tag: &str) -> Result<(), String> {
+        self.ensure_unreferenced(tag)?;
+        self.endpoints.retain(|item| item.tag != tag);
+        Ok(())
+    }
+
     pub fn policy_json(&self, page: PolicyPage) -> Result<String, String> {
         self.policy.section_json(page)
     }
 
     pub fn replace_policy(&mut self, page: PolicyPage, raw: &str) -> Result<(), String> {
-        self.policy.replace(page, raw, &self.outbounds, &self.groups)
+        self.policy.replace(page, raw, &self.outbounds, &self.groups, &self.endpoints)
     }
 
     fn ensure_unreferenced(&self, tag: &str) -> Result<(), String> {
@@ -109,8 +140,11 @@ impl WorkspaceDraft {
     /// Metadata-only workspace export; never includes session credentials.
     pub fn native_json(&self) -> Result<Value, String> {
         let mut value = self.general.json()?;
-        group::validate(&self.outbounds, &self.groups)?;
-        self.policy.validate(&self.outbounds, &self.groups)?;
+        group::validate(&self.outbounds, &self.groups, &self.endpoints)?;
+        self.policy.validate(&self.outbounds, &self.groups, &self.endpoints)?;
+        if !self.endpoints.is_empty() {
+            value["endpoints"] = Value::Array(self.endpoints.iter().map(Endpoint::native_json).collect::<Result<Vec<_>, _>>()?);
+        }
         let mut outbounds = self.outbounds.native_json()?;
         for group in &self.groups {
             outbounds.push(group.native_json()?);
@@ -251,6 +285,30 @@ mod tests {
         draft.replace_policy(PolicyPage::Dns, r#"{"resolvers":[{"tag":"local","type":"system"},{"tag":"remote","type":"udp","server":{"address":"192.0.2.1"}}],"rules":[{"when":{"domain":["example.com"]},"action":{"type":"route","resolver":"remote"}},{"action":{"type":"route","resolver":"local"}}],"final":"local"}"#)?;
         assert_eq!(draft.native_json()?["dns"]["rules"][0]["action"]["resolver"], "remote");
         assert_eq!(draft.native_json()?["dns"]["rules"][1]["action"]["resolver"], "local");
+        Ok(())
+    }
+
+    #[test]
+    fn endpoints_share_namespace_and_preserve_references() -> Result<(), String> {
+        let mut draft = WorkspaceDraft::default();
+        let endpoint = crate::endpoint::tests::fixture();
+        draft.save_endpoint(false, endpoint.clone())?;
+        assert!(draft.save_outbound(false, Outbound { tag: "wg".into(), ..Default::default() }).is_err());
+        draft.save_group(false, Group { tag: "select".into(), members: vec!["wg".into()], ..Default::default() })?;
+        assert!(draft.remove_endpoint("wg").is_err());
+        draft.replace_policy(PolicyPage::Routing, r#"{"final":"wg"}"#)?;
+        draft.remove_group("select")?;
+        assert!(draft.remove_endpoint("wg").is_err());
+        let mut credentials = crate::credentials::SessionCredentials::default();
+        assert!(credentials.materialize(&draft).is_err());
+        let secret = format!("D{}=", "A".repeat(42));
+        credentials.set_endpoint(&endpoint, secret.clone())?;
+        assert_eq!(credentials.materialize(&draft)?["endpoints"][0]["settings"]["privateKey"], secret);
+        assert!(!draft.encode()?.contains(&secret));
+        assert!(!draft.native_json()?.to_string().contains(&secret));
+        assert_eq!(WorkspaceDraft::decode(&draft.encode()?)?.native_json()?, draft.native_json()?);
+        draft.replace_policy(PolicyPage::Routing, "{}")?;
+        draft.remove_endpoint("wg")?;
         Ok(())
     }
 

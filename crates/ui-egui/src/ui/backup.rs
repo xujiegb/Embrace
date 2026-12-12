@@ -96,9 +96,10 @@ impl Embrace {
             ui.set_width((ctx.content_rect().width() - 48.0).clamp(160.0, 380.0));
             ui.heading(lang.text("Restore draft backup", "恢复草稿备份"));
             if let Restore::Review(draft) = restore {
-                ui.label(format!("{}: {} · {}: {}",
+                ui.label(format!("{}: {} · {}: {} · {}: {}",
                     lang.text("Outbounds", "出站"), draft.outbounds.entries().len(),
-                    lang.text("Groups", "策略组"), draft.groups().len()));
+                    lang.text("Groups", "策略组"), draft.groups().len(),
+                    lang.text("Endpoints", "端点"), draft.endpoints().len()));
                 ui.label(lang.text(
                     "Replace the entire draft and clear session credentials? Unsaved edits will be lost. The local database will not change until you save.",
                     "替换整个草稿并清除会话凭据？未保存的修改将丢失。手动保存前不会改写本地数据库。",
