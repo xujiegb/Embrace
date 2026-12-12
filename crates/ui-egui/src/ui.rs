@@ -8,10 +8,13 @@ use embrace_model::workspace::WorkspaceDraft;
 use embrace_storage::Store;
 use embrace_model::{CoreState, Language, Layout, Page, Preview, Role, SAMPLE_NODES, Theme};
 
+mod backup;
+
 #[derive(Default)]
 pub struct Embrace {
     state: Preview,
     draft: WorkspaceDraft,
+    restore: Option<backup::Restore>,
     store: Option<Store>,
     message: Option<String>,
     node_editor: Option<(bool, Outbound)>,
@@ -59,6 +62,19 @@ impl Embrace {
         app
     }
 
+    fn replace_draft(&mut self, draft: WorkspaceDraft) {
+        self.draft = draft;
+        self.credentials.clear();
+        self.credential_editor = None;
+        self.node_editor = None;
+        self.group_editor = None;
+        self.policy_editor = None;
+        self.policy_message = None;
+        self.node_error = None;
+        self.group_error = None;
+        self.import.clear();
+    }
+
     fn draft_actions(&mut self, ui: &mut Ui) {
         let lang = self.state.language;
         if self.policy_editor.as_ref().is_some_and(|(page, text)| self.draft.policy_json(*page).ok().as_deref() != Some(text.as_str())) {
@@ -103,13 +119,7 @@ impl Embrace {
             {
                 match store.load() {
                     Ok(draft) => {
-                        self.draft = draft.unwrap_or_default();
-                        self.credentials.clear();
-                        self.credential_editor = None;
-                        self.policy_editor = None;
-                        self.policy_message = None;
-                        self.node_error = None;
-                        self.group_error = None;
+                        self.replace_draft(draft.unwrap_or_default());
                         self.message = Some(
                             lang.text("Restored local draft; session credentials cleared.", "已恢复本机草稿，已清除会话凭据。")
                                 .to_owned(),
@@ -119,6 +129,7 @@ impl Embrace {
                 }
             }
         }
+        self.backup_actions(ui);
         if let Some(message) = &self.message {
             ui.label(message);
         }
@@ -943,6 +954,7 @@ impl Embrace {
 
 impl Embrace {
     fn render(&mut self, ui: &mut Ui) {
+        self.restore_dialog(ui.ctx());
         let layout = Layout::for_width(ui.available_width(), self.state.television);
         let compact = layout == Layout::Compact;
         let tv = layout == Layout::Television;
