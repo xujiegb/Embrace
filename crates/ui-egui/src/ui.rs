@@ -10,6 +10,7 @@ use embrace_storage::Store;
 use embrace_model::{CoreState, Language, Layout, Page, Preview, Role, SAMPLE_NODES, Theme};
 
 mod backup;
+mod rename;
 mod share_import;
 
 #[derive(Default)]
@@ -17,6 +18,7 @@ pub struct Embrace {
     state: Preview,
     draft: WorkspaceDraft,
     restore: Option<backup::Restore>,
+    rename: Option<rename::Rename>,
     share_import: Option<share_import::Import>,
     store: Option<Store>,
     message: Option<String>,
@@ -70,6 +72,7 @@ impl Embrace {
 
     fn replace_draft(&mut self, draft: WorkspaceDraft) {
         self.draft = draft;
+        self.rename = None;
         self.credentials.clear();
         self.share_import = None;
         self.credential_editor = None;
@@ -368,6 +371,7 @@ impl Embrace {
 
     fn outbound_editor(&mut self, ui: &mut Ui) {
         let lang = self.state.language;
+        let can_rename = self.can_rename();
         ui.label(RichText::new(lang.text("Local outbound drafts", "本地出站草稿")).strong());
         ui.label(RichText::new(lang.text("Basic protocol profiles; not connected.", "基础协议出站草稿，尚未接入 Core。")).weak());
         ui.label(lang.text("Credentials are session-only, excluded from saved drafts and clipboard exports.", "凭据仅在本次会话有效，不写入草稿或剪贴板导出。"));
@@ -396,6 +400,9 @@ impl Embrace {
                     }
                     if self.node_editor.is_none() && ui.button(lang.text("Edit", "编辑")).clicked() {
                         edit = Some(entry.clone());
+                    }
+                    if rename::rename_button(ui, lang.text("Rename outbound tag…", "重命名出站标签…"), can_rename, lang) {
+                        self.rename = Some(rename::Rename::new(&entry.tag, true));
                     }
                     if self.node_editor.is_none() && ui.button(lang.text("Remove from draft", "从草稿移除")).clicked() {
                         remove = Some(entry.tag.clone());
@@ -806,6 +813,7 @@ impl Embrace {
 
     fn group_editor(&mut self, ui: &mut Ui) {
         let lang = self.state.language;
+        let can_rename = self.can_rename();
         ui.label(RichText::new(lang.text("Strategy groups", "策略组")).strong());
         ui.label(RichText::new(lang.text("Member order is significant. Health checks are handled by Weneed.", "成员顺序影响策略，健康检查由 Weneed 执行。")).weak());
         if self.group_editor.is_none() && ui.button(lang.text("Add group", "新增策略组")).clicked() {
@@ -818,9 +826,12 @@ impl Embrace {
             ui.push_id(("group", &group.tag), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(if group.name.is_empty() { &group.tag } else { &group.name });
-                    ui.label(RichText::new(group.kind.native_name()).weak());
+                    ui.label(RichText::new(format!("{} · {}", group.tag, group.kind.native_name())).weak());
                     if self.group_editor.is_none() && ui.button(lang.text("Edit", "编辑")).clicked() {
                         edit = Some(group.clone());
+                    }
+                    if rename::rename_button(ui, lang.text("Rename group tag…", "重命名策略组标签…"), can_rename, lang) {
+                        self.rename = Some(rename::Rename::new(&group.tag, false));
                     }
                     if self.group_editor.is_none() && ui.button(lang.text("Remove from draft", "从草稿移除")).clicked() {
                         remove = Some(group.tag.clone());
@@ -1199,6 +1210,7 @@ impl Embrace {
 impl Embrace {
     fn render(&mut self, ui: &mut Ui) {
         self.restore_dialog(ui.ctx());
+        self.rename_dialog(ui.ctx());
         self.share_dialog(ui.ctx());
         let layout = Layout::for_width(ui.available_width(), self.state.television);
         let compact = layout == Layout::Compact;

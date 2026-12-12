@@ -94,6 +94,62 @@ impl WorkspaceDraft {
         Ok(())
     }
 
+    /// Rename a draft tag and its typed references, preserving order and unrelated metadata.
+    /// Validate the proposed workspace before replacing any part of the current draft.
+    pub fn rename_tag(&mut self, old: &str, new: &str) -> Result<(), String> {
+        let outbound_index = self.outbounds.entries().iter().position(|entry| entry.tag == old);
+        let group_index = self.groups.iter().position(|entry| entry.tag == old);
+        if outbound_index.is_none() && group_index.is_none() {
+            return Err("Tag no longer exists".into());
+        }
+        if old == new {
+            return Ok(());
+        }
+        if new.is_empty() || new.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err("Tag must be nonempty without whitespace or control characters".into());
+        }
+        if self.outbounds.entries().iter().any(|entry| entry.tag == new)
+            || self.groups.iter().any(|entry| entry.tag == new)
+            || self.endpoints.iter().any(|entry| entry.tag == new) {
+            return Err("Tag already in use".into());
+        }
+
+        let mut groups = self.groups.clone();
+        if let Some(index) = group_index {
+            groups[index].tag = new.to_owned();
+        }
+        for group in &mut groups {
+            for member in &mut group.members {
+                if member == old {
+                    *member = new.to_owned();
+                }
+            }
+            if group.default_member.as_deref() == Some(old) {
+                group.default_member = Some(new.to_owned());
+            }
+        }
+        let mut policy = self.policy.clone();
+        policy.rename_outbound_reference(old, new);
+
+        let replacement = if let Some(index) = outbound_index {
+            let mut entries = self.outbounds.entries().to_vec();
+            entries[index].tag = new.to_owned();
+            Some(Outbounds::from_entries(entries)?)
+        } else {
+            None
+        };
+        let outbounds = replacement.as_ref().unwrap_or(&self.outbounds);
+        self.general.json()?;
+        group::validate(outbounds, &groups, &self.endpoints)?;
+        policy.validate(outbounds, &groups, &self.endpoints)?;
+        if let Some(outbounds) = replacement {
+            self.outbounds = outbounds;
+        }
+        self.groups = groups;
+        self.policy = policy;
+        Ok(())
+    }
+
     pub fn remove_outbound(&mut self, tag: &str) -> Result<(), String> {
         self.ensure_unreferenced(tag)?;
         self.outbounds.remove(tag);
@@ -319,6 +375,73 @@ mod tests {
         assert_eq!(WorkspaceDraft::decode(&draft.encode()?)?.native_json()?, draft.native_json()?);
         draft.replace_policy(PolicyPage::Routing, "{}")?;
         draft.remove_endpoint("wg")?;
+        Ok(())
+    }
+
+    #[test]
+    fn rename_rewrites_typed_references_in_place_and_roundtrips() -> Result<(), String> {
+        let mut draft = WorkspaceDraft::default();
+        draft.general.set(FIELDS[8], Some("false".into()));
+        draft.save_endpoint(false, crate::endpoint::tests::fixture())?;
+        draft.save_outbound(false, Outbound { tag: "old".into(), name: "old".into(), ..Default::default() })?;
+        draft.save_outbound(false, Outbound { tag: "other".into(), ..Default::default() })?;
+        draft.save_group(false, Group { tag: "inner".into(), members: vec!["old".into(), "wg".into()],
+            default_member: Some("old".into()), ..Default::default() })?;
+        draft.save_group(false, Group { tag: "outer".into(), members: vec!["other".into(), "inner".into(), "old".into()],
+            default_member: Some("inner".into()), ..Default::default() })?;
+        draft.replace_policy(PolicyPage::Bundle, r#"{
+            "dns":{"resolvers":[{"tag":"old","type":"system"}],"final":"old"},
+            "route":{"rules":[
+                {"when":{"domain":["old"]},"action":{"type":"route","outbound":"old"}},
+                {"when":{"ruleSet":["old"]},"action":{"type":"route","outbound":"inner"}}
+            ],"final":"inner"},
+            "ruleSets":[{"tag":"old","type":"inline","settings":{"rules":[{"domain":["old"]}]}}]
+        }"#)?;
+        let before = draft.native_json()?;
+        draft.rename_tag("old", "new")?;
+        draft.rename_tag("inner", "selected")?;
+        let after = draft.native_json()?;
+        assert_eq!(after["outbound"][0]["name"], "old");
+        assert_eq!(after["outbound"][0]["tag"], "new");
+        assert_eq!(after["outbound"][1], before["outbound"][1]);
+        assert_eq!(after["outbound"][2]["tag"], "selected");
+        assert_eq!(after["outbound"][2]["settings"], json!({"members":["new","wg"],"default":"new"}));
+        assert_eq!(after["outbound"][3]["settings"], json!({"members":["other","selected","new"],"default":"selected"}));
+        assert_eq!(after["route"]["final"], "selected");
+        assert_eq!(after["route"]["rules"][0]["action"]["outbound"], "new");
+        assert_eq!(after["route"]["rules"][1]["action"]["outbound"], "selected");
+        for key in ["general", "dns", "ruleSets", "endpoints"] {
+            assert_eq!(after[key], before[key]);
+        }
+        for i in 0..2 {
+            assert_eq!(after["route"]["rules"][i]["when"], before["route"]["rules"][i]["when"]);
+        }
+        assert_eq!(WorkspaceDraft::decode(&draft.encode()?)?.native_json()?, after);
+        Ok(())
+    }
+
+    #[test]
+    fn rename_rejects_conflicts_without_changing_the_draft() -> Result<(), String> {
+        let mut draft = WorkspaceDraft::default();
+        draft.save_endpoint(false, crate::endpoint::tests::fixture())?;
+        for tag in ["node", "other"] {
+            draft.save_outbound(false, Outbound { tag: tag.into(), ..Default::default() })?;
+        }
+        draft.save_group(false, Group { tag: "group".into(), members: vec!["node".into()], ..Default::default() })?;
+        draft.replace_policy(PolicyPage::Routing, r#"{"final":"node"}"#)?;
+        let before = draft.encode()?;
+        for (old, new) in [("missing", "new"), ("wg", "new"), ("node", "group"), ("group", "node"),
+            ("node", "other"), ("node", "wg"), ("group", "wg"), ("node", ""), ("group", "bad tag"),
+            ("group", "bad\ntg")] {
+            assert!(draft.rename_tag(old, new).is_err(), "{old} → {new}");
+            assert_eq!(draft.encode()?, before);
+        }
+        draft.rename_tag("node", "node")?;
+        assert_eq!(draft.encode()?, before);
+        draft.general.set(FIELDS[0], Some("0".into()));
+        assert!(draft.rename_tag("node", "new").is_err());
+        draft.general.set(FIELDS[0], None);
+        assert_eq!(draft.encode()?, before);
         Ok(())
     }
 

@@ -144,7 +144,7 @@ impl Embrace {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use egui::{Context, Event, FullOutput};
     use embrace_model::{
@@ -202,7 +202,7 @@ mod tests {
         output
     }
 
-    fn click(ctx: &Context, app: &mut Embrace, label: &str) -> FullOutput {
+    pub(in crate::ui) fn click(ctx: &Context, app: &mut Embrace, label: &str) -> FullOutput {
         frame(ctx, app, vec![]);
         let output = frame(ctx, app, vec![]);
         let pos = output

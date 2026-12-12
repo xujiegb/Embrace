@@ -375,6 +375,18 @@ impl Policy {
             || self.route.rules.iter().any(|rule| matches!(&rule.action, RouteAction::Route { outbound } if outbound == tag))
     }
 
+    pub(crate) fn rename_outbound_reference(&mut self, old: &str, new: &str) {
+        if self.route.final_outbound.as_deref() == Some(old) {
+            self.route.final_outbound = Some(new.to_owned());
+        }
+        for rule in &mut self.route.rules {
+            if let RouteAction::Route { outbound } = &mut rule.action
+                && outbound == old {
+                *outbound = new.to_owned();
+            }
+        }
+    }
+
     pub fn append_native(&self, root: &mut Value) -> Result<(), String> {
         for (key, value) in [
             ("dns", serde_json::to_value(&self.dns)),
