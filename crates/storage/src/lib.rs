@@ -16,7 +16,7 @@ impl Store {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let db = Database::create(path).map_err(|e| e.to_string())?;
+        let db = Database::builder().set_cache_size(1024 * 1024).create(path).map_err(|e| e.to_string())?;
         let write = db.begin_write().map_err(|e| e.to_string())?;
         {
             write.open_table(DRAFTS).map_err(|e| e.to_string())?;
@@ -64,6 +64,27 @@ mod tests {
         let reopened = Store::open(&path)?;
         let restored = reopened.load()?.ok_or("Missing saved draft")?;
         assert_eq!(restored.general.get(FIELDS[0]), Some("20"));
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_saved_data_is_not_silently_replaced() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("drafts.redb");
+        let store = Store::open(&path)?;
+        let raw = r#"{"version":2,"fields":{},"outbounds":[]}"#;
+        let write = store.db.begin_write()?;
+        write.open_table(DRAFTS)?.insert(KEY, raw)?;
+        write.commit()?;
+        drop(store);
+        let reopened = Store::open(&path)?;
+        assert!(reopened.load().is_err());
+        let read = reopened.db.begin_read()?;
+        let saved = read
+            .open_table(DRAFTS)?
+            .get_owned(KEY)?
+            .ok_or("Missing future draft")?;
+        assert_eq!(saved.value(), raw);
         Ok(())
     }
 }

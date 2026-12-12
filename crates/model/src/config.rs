@@ -94,6 +94,33 @@ pub struct Draft {
 }
 
 impl Draft {
+    /// Accept only settings fragments this editor can round-trip without dropping data.
+    /// Full Core configurations, unknown fields and incorrectly typed values are rejected.
+    pub fn from_fragment(text: &str) -> Result<Self, String> {
+        let source: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
+        let mut draft = Self::default();
+        for &field in FIELDS {
+            let Some(value) = field
+                .path
+                .split('.')
+                .try_fold(&source, |node, key| node.get(key))
+            else {
+                continue;
+            };
+            let raw = match (field.kind, value) {
+                (Kind::Boolean, Value::Bool(value)) => value.to_string(),
+                (Kind::Integer { .. }, Value::Number(value)) => value.to_string(),
+                (Kind::Choice(_), Value::String(value)) => value.to_owned(),
+                _ => return Err(format!("{}: unexpected JSON type", field.path)),
+            };
+            draft.set(field, Some(raw));
+        }
+        if draft.json()? != source {
+            return Err("Unsupported settings or invalid fragment structure".into());
+        }
+        Ok(draft)
+    }
+
     pub fn get(&self, field: Field) -> Option<&str> {
         self.values.get(field.path).map(String::as_str)
     }
@@ -146,6 +173,34 @@ impl Draft {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn round_trip_all_supported_fields() -> Result<(), String> {
+        let mut draft = Draft::default();
+        for &field in FIELDS {
+            draft.set(field, Some(field.default.into()));
+        }
+        let value = draft.json()?;
+        assert_eq!(Draft::from_fragment(&value.to_string())?.json()?, value);
+        Ok(())
+    }
+
+    #[test]
+    fn reject_unknown_fields_wrong_types_and_invalid_values() {
+        for value in [
+            json!([]),
+            json!({"general":null}),
+            json!({"outbound":[]}),
+            json!({"general":{"stats":{"inbound":{"enabled":true}}}}),
+            json!({"general":{"stats":{"enabled":"false"}}}),
+            json!({"general":{"stats":{"enabled":false,"other":1}}}),
+            json!({"general":{"connectionPolicy":{"connectTimeoutSecs":0}}}),
+            json!({"general":{"connectionPolicy":{"connectTimeoutSecs":"10"}}}),
+            json!({"general":{"log":{"runtime":{"level":"bad"}}}}),
+        ] {
+            assert!(Draft::from_fragment(&value.to_string()).is_err(), "{value}");
+        }
+    }
 
     #[test]
     fn omitted_and_explicit_values_differ() {

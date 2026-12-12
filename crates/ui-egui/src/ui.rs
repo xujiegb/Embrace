@@ -1,5 +1,5 @@
 use eframe::egui::{self, Align, Color32, Frame, RichText, Stroke, Ui};
-use embrace_model::config::{FIELDS, Kind, Section};
+use embrace_model::config::{Draft, FIELDS, Kind, Section};
 use embrace_model::outbound::{Outbound, Protocol};
 use embrace_model::group::{Group, GroupKind};
 use embrace_model::workspace::WorkspaceDraft;
@@ -18,6 +18,7 @@ pub struct Embrace {
     group_error: Option<String>,
     settings_section: Option<Section>,
     search: String,
+    import: String,
 }
 
 impl Embrace {
@@ -43,10 +44,17 @@ impl Embrace {
 
     fn draft_actions(&mut self, ui: &mut Ui) {
         let lang = self.state.language;
+        if self.node_editor.is_some() || self.group_editor.is_some() {
+            ui.label(lang.text(
+                "Keep or cancel pending edits in Nodes before saving or copying the workspace.",
+                "请先在节点页完成或取消正在编辑的内容，再保存或复制工作区。",
+            ));
+            return;
+        }
         match self.draft.native_json() {
             Ok(value) => {
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button(lang.text("Copy Native JSON", "复制原生 JSON")).clicked() {
+                    if ui.button(lang.text("Copy workspace JSON", "复制工作区 JSON")).clicked() {
                         match serde_json::to_string_pretty(&value) {
                             Ok(json) => ui.ctx().copy_text(json),
                             Err(error) => self.message = Some(error.to_string()),
@@ -64,8 +72,33 @@ impl Embrace {
             }
             Err(error) => { ui.colored_label(ui.visuals().error_fg_color, error); }
         }
+        if let Some(store) = &self.store {
+            if ui
+                .button(lang.text("Revert all unsaved edits", "撤销所有未保存修改"))
+                .clicked()
+            {
+                match store.load() {
+                    Ok(draft) => {
+                        self.draft = draft.unwrap_or_default();
+                        self.node_error = None;
+                        self.group_error = None;
+                        self.message = Some(
+                            lang.text("Restored local draft.", "已恢复本机草稿。")
+                                .to_owned(),
+                        );
+                    }
+                    Err(error) => self.message = Some(error),
+                }
+            }
+        }
         if let Some(message) = &self.message {
             ui.label(message);
+        }
+    }
+
+    fn changed(&mut self) {
+        if self.store.is_some() {
+            self.message = Some(self.t("Unsaved changes", "修改尚未保存").into());
         }
     }
 
@@ -288,6 +321,7 @@ impl Embrace {
         }
         if let Some(tag) = remove {
             self.node_error = self.draft.remove_outbound(&tag).err();
+            if self.node_error.is_none() { self.changed(); }
         }
         if let Some((editing, entry)) = &mut self.node_editor {
             ui.label("Tag");
@@ -319,6 +353,7 @@ impl Embrace {
                 match self.draft.save_outbound(*editing, entry.clone()) {
                     Ok(()) => {
                         self.node_editor = None;
+                        self.changed();
                         self.node_error = None;
                     }
                     Err(error) => self.node_error = Some(error.to_owned()),
@@ -364,6 +399,7 @@ impl Embrace {
         }
         if let Some(tag) = remove {
             self.group_error = self.draft.remove_group(&tag).err();
+            if self.group_error.is_none() { self.changed(); }
         }
         if let Some((editing, group)) = &mut self.group_editor {
             ui.push_id("group-editor", |ui| {
@@ -437,6 +473,7 @@ impl Embrace {
                 match self.draft.save_group(*editing, group.clone()) {
                     Ok(()) => {
                         self.group_editor = None;
+                        self.changed();
                         self.group_error = None;
                     }
                     Err(error) => self.group_error = Some(error),
@@ -520,6 +557,7 @@ impl Embrace {
                         ui.label(RichText::new(field.path).small().weak());
                         let mut explicit = self.draft.general.get(field).is_some();
                         if ui.checkbox(&mut explicit, lang.text("Override default", "覆盖默认值")).changed() {
+                            self.changed();
                             self.draft.general.set(field, explicit.then(|| field.default.to_owned()));
                         }
                         if let Some(raw) = self.draft.general.get(field) {
@@ -544,6 +582,7 @@ impl Embrace {
                                 }
                             }
                             if self.draft.general.get(field) != Some(value.as_str()) {
+                                self.changed();
                                 self.draft.general.set(field, Some(value));
                             }
                         } else {
@@ -553,18 +592,52 @@ impl Embrace {
             });
         }
         ui.separator();
-        ui.label(self.t("Native JSON fragment", "原生 JSON 片段"));
+        ui.collapsing(lang.text("Import settings fragment", "导入设置片段"), |ui| {
+            ui.label(lang.text("Replace connection, logging and statistics settings only. Outbounds and groups stay unchanged. Full Core files are not supported.", "仅替换连接、日志与统计设置，出站和策略组保持不变。不支持完整 Core 配置。"));
+            ui.add(egui::TextEdit::multiline(&mut self.import).code_editor().desired_width(f32::INFINITY).char_limit(65536));
+            if !self.import.trim().is_empty() {
+                match Draft::from_fragment(&self.import) {
+                    Ok(draft) => {
+                        if ui.button(lang.text("Replace settings", "替换设置")).clicked() {
+                            self.draft.general = draft;
+                            self.import.clear();
+                            self.changed();
+                        }
+                    }
+                    Err(error) => { ui.colored_label(ui.visuals().error_fg_color, error); }
+                }
+            }
+        });
+        if ui
+            .button(lang.text("Reset all general settings", "重置所有常规设置"))
+            .clicked()
+        {
+            self.draft.general = Draft::default();
+            self.changed();
+        }
+        ui.label(lang.text("Settings fragment", "设置片段"));
         match self.draft.general.json() {
             Ok(value) => {
-                let json = value.to_string();
-                if ui.button(self.t("Copy JSON", "复制 JSON")).clicked() {
+                let json = format!("{value:#}");
+                if ui
+                    .button(lang.text("Copy settings only", "仅复制设置"))
+                    .clicked()
+                {
                     ui.ctx().copy_text(json.clone());
                 }
                 ui.monospace(json);
             }
-            Err(error) => { ui.colored_label(ui.visuals().error_fg_color, error); }
+            Err(error) => {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
         }
-        ui.label(RichText::new(self.t("Core validation is still required.", "仍须由 Core 进行完整校验。")).weak());
+        ui.label(
+            RichText::new(self.t(
+                "Core validation is still required.",
+                "仍须由 Core 进行完整校验。",
+            ))
+            .weak(),
+        );
         self.draft_actions(ui);
     }
 
@@ -585,8 +658,8 @@ impl Embrace {
     }
 }
 
-impl eframe::App for Embrace {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+impl Embrace {
+    fn render(&mut self, ui: &mut Ui) {
         let layout = Layout::for_width(ui.available_width(), self.state.television);
         let compact = layout == Layout::Compact;
         let tv = layout == Layout::Television;
@@ -620,5 +693,39 @@ impl eframe::App for Embrace {
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| self.content(ui));
         });
+    }
+}
+
+impl eframe::App for Embrace {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.render(ui);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_desktop_compact_and_tv_without_a_window_or_storage() {
+        let mut app = Embrace::default();
+        let ctx = egui::Context::default();
+        for (width, tv) in [(1000.0, false), (340.0, false), (1920.0, true)] {
+            app.state.television = tv;
+            for page in [Page::Home, Page::Nodes, Page::Settings] {
+                app.state.navigate(page);
+                app.settings_section = (page == Page::Settings).then_some(Section::Statistics);
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 680.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| app.render(ui));
+                output.textures_delta.clear(); // This test has no GPU texture consumer.
+                assert!(!output.shapes.is_empty());
+            }
+        }
     }
 }
