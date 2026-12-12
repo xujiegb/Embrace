@@ -11,7 +11,7 @@ pub(super) enum Import {
 impl Embrace {
     pub(super) fn share_actions(&mut self, ui: &mut Ui) {
         let lang = self.state.language;
-        ui.label(lang.text("Import VLESS, Trojan, AnyTLS, Hysteria 2 or TUIC share links. TLS/REALITY subset only.", "导入 VLESS、Trojan、AnyTLS、Hysteria 2 或 TUIC 链接，仅支持 TLS/REALITY 子集。"));
+        ui.label(lang.text("Import supported share links or a Base64 subscription body. VMess requires AEAD/TLS; SS plugins are unsupported.", "导入支持的节点链接或 Base64 订阅内容。VMess 仅支持 AEAD/TLS，SS 不支持插件。"));
         let available = self.restore.is_none() && self.share_import.is_none() && self.node_editor.is_none()
             && self.group_editor.is_none() && self.endpoint_editor.is_none() && !self.policy_pending();
         if ui.add_enabled(available, egui::Button::new(lang.text("Paste share links…", "粘贴节点链接…"))).clicked() {
@@ -44,7 +44,7 @@ impl Embrace {
                     ui.label(lang.text("Append only. Credentials remain in this session. Nothing is saved or applied yet.", "仅追加节点，凭据仅保存在本次会话中，尚未保存或应用。"));
                 }
                 Import::Rejected(error) => { ui.colored_label(ui.visuals().error_fg_color, error.as_str()); }
-                Import::Waiting => { ui.label(lang.text("Paste one link per line (Ctrl+V or ⌘V).", "每行粘贴一个链接（Ctrl+V 或 ⌘V）。")); }
+                Import::Waiting => { ui.label(lang.text("Paste links (one per line) or a Base64 subscription body (Ctrl+V or ⌘V).", "粘贴每行一个的链接或 Base64 订阅内容（Ctrl+V 或 ⌘V）。")); }
             }
             ui.horizontal_wrapped(|ui| {
                 if ui.button(lang.text("Cancel", "取消")).clicked() { ui.close(); }

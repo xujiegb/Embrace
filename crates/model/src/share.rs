@@ -1,7 +1,7 @@
 //! Strict, offline subset of common share links. Unknown options are rejected
 //! rather than silently changing the connection. Never log input or errors from parsers.
 use std::{collections::{BTreeMap, BTreeSet}, net::IpAddr};
-use crate::{credentials::SessionCredentials, outbound::{Fingerprint, Outbound, Protocol, Reality, Transport, TransportKind, XhttpMode, XhttpVersion}, workspace::WorkspaceDraft};
+use crate::{credentials::SessionCredentials, outbound::{Fingerprint, Outbound, Protocol, Reality, SsMethod, Transport, TransportKind, XhttpMode, XhttpVersion}, workspace::WorkspaceDraft};
 
 const MAX_BYTES: usize = 256 * 1024;
 const MAX_LINKS: usize = 256;
@@ -63,11 +63,176 @@ fn server(raw: &str) -> Result<(String, String), &'static str> {
     Ok((host.parse::<IpAddr>().map_or_else(|_| host.to_owned(), |ip| ip.to_string()), port.to_string()))
 }
 
+// Strict RFC 4648 decoding, accepting padded or unpadded standard or URL-safe
+// alphabets, never mixed alphabets or noncanonical trailing bits.
+fn base64(raw: &str) -> Result<String, &'static str> {
+    let raw = raw.trim();
+    let encoded = raw.trim_end_matches('=');
+    let padding = raw.len() - encoded.len();
+    let remainder = encoded.len() % 4;
+    if encoded.is_empty() || remainder == 1 || (padding != 0 && padding != (4-remainder)%4) {
+        return Err("Invalid Base64 length or padding");
+    }
+    let mut output = Vec::with_capacity(encoded.len() / 4 * 3 + 2);
+    let mut bits = 0u32;
+    let mut count = 0u32;
+    let mut standard = false;
+    let mut url_safe = false;
+    for byte in encoded.bytes() {
+        let digit = match byte {
+            b'A'..=b'Z' => byte-b'A',
+            b'a'..=b'z' => byte-b'a'+26,
+            b'0'..=b'9' => byte-b'0'+52,
+            b'+' => { standard = true; 62 }
+            b'/' => { standard = true; 63 }
+            b'-' => { url_safe = true; 62 }
+            b'_' => { url_safe = true; 63 }
+            _ => return Err("Invalid Base64 character"),
+        };
+        if standard && url_safe { return Err("Mixed Base64 alphabets"); }
+        bits = (bits << 6) | u32::from(digit);
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            output.push((bits >> count) as u8);
+            bits &= (1 << count)-1;
+        }
+    }
+    if bits != 0 { return Err("Noncanonical Base64 trailing bits"); }
+    String::from_utf8(output).map_err(|_| "Base64 content is not UTF-8")
+}
+
+fn parse_ss(rest: &str) -> Result<Imported, &'static str> {
+    let (body, name) = match rest.split_once('#') {
+        Some((body, name)) if !name.contains('#') => (body, decode(name)?),
+        Some(_) => return Err("Unexpected fragment separator"),
+        None => (rest, String::new()),
+    };
+    if body.contains('?') { return Err("Shadowsocks plugin or query options are not supported"); }
+    let (method, primary, address, port, encoded) = if let Some((userinfo, host)) = body.rsplit_once('@') {
+        let host = host.strip_suffix('/').unwrap_or(host);
+        if userinfo.contains(['@', '/']) { return Err("Invalid Shadowsocks user information"); }
+        let (method, pass, encoded) = if let Some((method, pass)) = userinfo.split_once(':') {
+            (decode(method)?, decode(pass)?, false)
+        } else {
+            let decoded = base64(&decode(userinfo)?)?;
+            let (method, pass) = decoded.split_once(':').ok_or("Missing Shadowsocks method or password")?;
+            (method.to_owned(), pass.to_owned(), true)
+        };
+        let (address, port) = server(host)?;
+        (method, pass, address, port, encoded)
+    } else {
+        // Legacy ss://BASE64(method:password@host:port).
+        let decoded = base64(body)?;
+        let (userinfo, host) = decoded.rsplit_once('@').ok_or("Missing Shadowsocks server")?;
+        let (method, pass) = userinfo.split_once(':').ok_or("Missing Shadowsocks method or password")?;
+        let (address, port) = server(host)?;
+        (method.to_owned(), pass.to_owned(), address, port, true)
+    };
+    let method = SsMethod::ALL.into_iter().find(|m| m.name() == method).ok_or("Unsupported Shadowsocks method")?;
+    if encoded && method.key_bytes().is_some() {
+        return Err("SS-2022 requires percent-encoded, not Base64-encoded user information");
+    }
+    let profile = Outbound { tag: "import-preview".into(), name, protocol: Protocol::Shadowsocks,
+        address, port, ss_method: Some(method), ..Default::default() };
+    profile.native_json()?;
+    Ok(Imported { profile, primary, password: None, short_id: None })
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Decimal {
+    Text(String),
+    Number(u64),
+}
+impl Decimal {
+    fn value(self) -> Result<u64, &'static str> {
+        match self {
+            Self::Number(n) => Ok(n),
+            Self::Text(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) =>
+                s.parse().map_err(|_| "Invalid VMess integer"),
+            Self::Text(_) => Err("Invalid VMess integer"),
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VmessLink {
+    v: Decimal,
+    #[serde(default)]
+    ps: String,
+    add: String,
+    port: Decimal,
+    id: String,
+    aid: Decimal,
+    #[serde(default)]
+    scy: String,
+    net: String,
+    #[serde(rename = "type", default)]
+    disguise: String,
+    #[serde(default)]
+    host: String,
+    #[serde(default)]
+    path: String,
+    tls: String,
+    #[serde(default)]
+    sni: String,
+    #[serde(default)]
+    fp: String,
+    #[serde(default)]
+    alpn: String,
+}
+
+fn parse_vmess(rest: &str) -> Result<Imported, &'static str> {
+    let decoded = base64(rest)?;
+    if !decoded.trim_start().starts_with('{') { return Err("Expected VMess JSON object"); }
+    // Do not expose serde errors; malformed fields can contain credentials.
+    let link: VmessLink = serde_json::from_str(&decoded).map_err(|_| "Invalid or unsupported VMess JSON")?;
+    if link.v.value()? != 2 || link.aid.value()? != 0 || !matches!(link.scy.as_str(), "" | "auto")
+        || link.tls != "tls" || !matches!(link.disguise.as_str(), "" | "none") || !link.alpn.is_empty() {
+        return Err("VMess import requires v2, AEAD, auto cipher, TLS and no unsupported options");
+    }
+    let port = link.port.value()?;
+    let host = if link.add.parse::<std::net::Ipv6Addr>().is_ok() { format!("[{}]", link.add) } else { link.add };
+    let (address, port) = server(&format!("{host}:{port}"))?;
+    let kind = match link.net.as_str() {
+        "tcp" | "raw" => TransportKind::Tcp,
+        "ws" => TransportKind::Ws,
+        "httpupgrade" => TransportKind::Httpupgrade,
+        "grpc" => TransportKind::Grpc,
+        _ => return Err("Unsupported VMess transport"),
+    };
+    let mut transport = Transport { kind, ..Default::default() };
+    match kind {
+        TransportKind::Tcp => {
+            if !link.host.is_empty() || !link.path.is_empty() { return Err("Unsupported VMess TCP disguise settings"); }
+        }
+        TransportKind::Grpc => {
+            transport.service_name = (!link.path.is_empty()).then_some(link.path);
+            transport.host = (!link.host.is_empty()).then_some(link.host);
+        }
+        _ => {
+            transport.path = (!link.path.is_empty()).then_some(link.path);
+            transport.host = (!link.host.is_empty()).then_some(link.host);
+        }
+    }
+    let fingerprint = if link.fp.is_empty() { None } else {
+        Some(Fingerprint::ALL.into_iter().find(|f| f.name() == link.fp).ok_or("Unsupported VMess fingerprint")?)
+    };
+    let profile = Outbound { tag: "import-preview".into(), name: link.ps, protocol: Protocol::Vmess,
+        address, port, server_name: link.sni, fingerprint, transport: Some(transport), ..Default::default() };
+    profile.native_json()?;
+    Ok(Imported { profile, primary: link.id, password: None, short_id: None })
+}
+
 fn parse(line: &str) -> Result<Imported, &'static str> {
     if line.len() > MAX_LINK_BYTES || line.chars().any(char::is_whitespace) {
         return Err("URI too long or contains unescaped whitespace");
     }
     let (scheme, rest) = line.split_once("://").ok_or("Expected a share URI")?;
+    if scheme == "ss" { return parse_ss(rest); }
+    if scheme == "vmess" { return parse_vmess(rest); }
     let protocol = match scheme {
         "vless" => Protocol::Vless,
         "trojan" => Protocol::Trojan,
@@ -169,6 +334,15 @@ impl Batch {
     /// Accept a bounded newline-delimited list, or reject the entire batch.
     pub fn parse(raw: &str) -> Result<Self, String> {
         if raw.len() > MAX_BYTES { return Err("Import exceeds 256 KiB".into()); }
+        let decoded;
+        let raw = if raw.contains("://") {
+            raw
+        } else {
+            let compact: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+            decoded = base64(&compact)?;
+            if decoded.len() > MAX_BYTES { return Err("Decoded subscription exceeds 256 KiB".into()); }
+            decoded.as_str()
+        };
         let mut entries = Vec::new();
         for (index, line) in raw.lines().enumerate() {
             let line = line.trim();
@@ -217,6 +391,55 @@ impl Batch {
 mod tests {
     use super::*;
     const UUID: &str = "123e4567-e89b-42d3-a456-426614174000";
+
+    // Independent test encoder for fixture generation only.
+    fn encode(raw: &str) -> String {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut output = String::new();
+        for chunk in raw.as_bytes().chunks(3) {
+            let a = u32::from(chunk[0]);
+            let b = u32::from(*chunk.get(1).unwrap_or(&0));
+            let c = u32::from(*chunk.get(2).unwrap_or(&0));
+            let value = (a << 16) | (b << 8) | c;
+            for i in 0..4 {
+                output.push(if i > chunk.len() { '=' } else { ALPHABET[((value >> (18-i*6)) & 63) as usize] as char });
+            }
+        }
+        output
+    }
+
+    #[test]
+    fn base64_subscription_ss_and_vmess() -> Result<(), String> {
+        let vmess = format!(r#"{{"v":"2","ps":"VMess","add":"example.org","port":443,"id":"{UUID}","aid":0,"scy":"auto","net":"ws","type":"none","host":"example.org","path":"/ws","tls":"tls","sni":"example.org"}}"#);
+        let ss = encode("aes-128-gcm:fixture:password").trim_end_matches('=').replace('+', "-").replace('/', "_");
+        let legacy = encode("aes-256-gcm:legacy-fixture@example.net:8388");
+        let key = format!("{}%3D%3D", "A".repeat(22));
+        let links = format!("ss://{ss}@example.org:8388/#SS\nss://{legacy}\nss://2022-blake3-aes-128-gcm:{key}@example.org:443\nvmess://{}", encode(&vmess));
+        let subscription = encode(&links);
+        let wrapped = subscription.as_bytes().chunks(64).map(|chunk| std::str::from_utf8(chunk).unwrap_or_default()).collect::<Vec<_>>().join("\n");
+        let mut draft = WorkspaceDraft::default();
+        let mut credentials = SessionCredentials::default();
+        assert_eq!(Batch::parse(&wrapped)?.commit(&mut draft, &mut credentials)?, 4);
+        let native = credentials.materialize(&draft)?;
+        assert_eq!(native["outbound"][0]["settings"]["password"], "fixture:password");
+        assert_eq!(native["outbound"][1]["settings"]["password"], "legacy-fixture");
+        assert_eq!(native["outbound"][2]["settings"]["password"], format!("{}==", "A".repeat(22)));
+        assert_eq!(native["outbound"][3]["settings"]["uuid"], UUID);
+        assert_eq!(native["outbound"][3]["transport"]["settings"]["path"], "/ws");
+        let backup = draft.encode()?;
+        assert!(!backup.contains(UUID) && !backup.contains("fixture:password"));
+        assert!(Batch::parse(&format!("vmess://{}", encode(&vmess.replace("\"aid\":0", "\"aid\":1")))).is_err());
+        assert!(Batch::parse(&format!("vmess://{}", encode(&vmess.replace("\"tls\":\"tls\"", "\"tls\":\"none\"")))).is_err());
+        assert!(Batch::parse(&format!("vmess://{}", encode(&vmess.replace("\"aid\":0", "\"aid\":0,\"aid\":0")))).is_err());
+        assert!(Batch::parse(&format!("ss://{}@example.org:443", encode(&format!("2022-blake3-aes-128-gcm:{}==", "A".repeat(22))))).is_err());
+        assert!(Batch::parse("ss://aes-128-gcm:pw@example.org:443/?plugin=unsupported").is_err());
+        for invalid in ["Zh==", "Zg=", "Zg===", "A", "AA+-", "Zg==extra"] {
+            assert!(base64(invalid).is_err());
+        }
+        assert_eq!(base64("Zg==")?, "f");
+        assert_eq!(base64("Zg")?, "f");
+        Ok(())
+    }
 
     #[test]
     fn batch_is_atomic_and_credentials_are_not_exported() -> Result<(), String> {
