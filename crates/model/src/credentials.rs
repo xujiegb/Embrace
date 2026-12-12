@@ -11,10 +11,16 @@ struct BoundCredential {
     short_id: Option<String>,
 }
 
+struct EndpointCredentials {
+    endpoint: Endpoint,
+    private_key: String,
+    psks: Vec<Option<String>>,
+}
+
 #[derive(Default)]
 pub struct SessionCredentials {
     entries: BTreeMap<String, BoundCredential>,
-    endpoint_keys: BTreeMap<String, (Endpoint, String)>,
+    endpoint_keys: BTreeMap<String, EndpointCredentials>,
 }
 
 fn valid_uuid(value: &str) -> bool {
@@ -116,14 +122,25 @@ impl SessionCredentials {
     }
 
     pub fn set_endpoint(&mut self, endpoint: &Endpoint, private_key: String) -> Result<(), &'static str> {
+        self.set_endpoint_with_psks(endpoint, private_key, (0..endpoint.peers.len()).map(|_| None).collect())
+    }
+
+    /// Replace all credentials atomically, bound to exact endpoint and peer metadata.
+    pub fn set_endpoint_with_psks(&mut self, endpoint: &Endpoint, private_key: String, psks: Vec<Option<String>>) -> Result<(), &'static str> {
         endpoint.native_json()?;
         if !valid_key(&private_key) { return Err("Invalid WireGuard private key"); }
-        self.endpoint_keys.insert(endpoint.tag.clone(), (endpoint.clone(), private_key));
+        if psks.len() != endpoint.peers.len() { return Err("Peer credential count mismatch"); }
+        for (peer, psk) in endpoint.peers.iter().zip(&psks) {
+            if peer.requires_psk != psk.is_some() || psk.as_ref().is_some_and(|value| !valid_key(value)) {
+                return Err("Required peer PSK missing, invalid, or not enabled");
+            }
+        }
+        self.endpoint_keys.insert(endpoint.tag.clone(), EndpointCredentials { endpoint: endpoint.clone(), private_key, psks });
         Ok(())
     }
 
     pub fn endpoint_ready(&self, endpoint: &Endpoint) -> bool {
-        self.endpoint_keys.get(&endpoint.tag).is_some_and(|(bound, _)| bound == endpoint)
+        self.endpoint_keys.get(&endpoint.tag).is_some_and(|bound| bound.endpoint == *endpoint)
     }
 
     pub fn remove(&mut self, tag: &str) {
@@ -164,9 +181,14 @@ impl SessionCredentials {
             native["outbound"] = Value::Array(entries);
         }
         for (index, endpoint) in draft.endpoints().iter().enumerate() {
-            let (_, key) = self.endpoint_keys.get(&endpoint.tag).filter(|(bound, _)| bound == endpoint)
-                .ok_or_else(|| format!("Session private key missing for {}", endpoint.tag))?;
-            native["endpoints"][index]["settings"]["privateKey"] = json!(key);
+            let bound = self.endpoint_keys.get(&endpoint.tag).filter(|bound| bound.endpoint == *endpoint)
+                .ok_or_else(|| format!("Session endpoint credentials missing for {}", endpoint.tag))?;
+            native["endpoints"][index]["settings"]["privateKey"] = json!(bound.private_key);
+            for (peer_index, psk) in bound.psks.iter().enumerate() {
+                if let Some(psk) = psk {
+                    native["endpoints"][index]["settings"]["peers"][peer_index]["preSharedKey"] = json!(psk);
+                }
+            }
         }
         Ok(native)
     }
@@ -241,6 +263,33 @@ mod tests {
                 assert_eq!(session.materialize(&draft)?["outbound"][0]["settings"]["password"], primary);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn peer_psk_requirement_survives_backup_without_secret() -> Result<(), String> {
+        let mut endpoint = crate::endpoint::tests::fixture();
+        endpoint.peers[0].requires_psk = true;
+        let private_key = format!("D{}=", "A".repeat(42));
+        let psk = format!("E{}=", "A".repeat(42));
+        let mut draft = WorkspaceDraft::default();
+        draft.save_endpoint(false, endpoint.clone())?;
+        let mut session = SessionCredentials::default();
+        assert!(session.set_endpoint(&endpoint, private_key.clone()).is_err());
+        assert!(session.materialize(&draft).is_err());
+        session.set_endpoint_with_psks(&endpoint, private_key.clone(), vec![Some(psk.clone())])?;
+        let value = session.materialize(&draft)?;
+        assert_eq!(value["endpoints"][0]["settings"]["peers"][0]["preSharedKey"], psk);
+        assert!(session.set_endpoint_with_psks(&endpoint, private_key.clone(), vec![Some(format!("{}=", "A".repeat(43)))]).is_err());
+        assert_eq!(session.materialize(&draft)?, value);
+        let backup = draft.encode()?;
+        assert!(!backup.contains(&psk) && !backup.contains(&private_key));
+        let restored = WorkspaceDraft::decode(&backup)?;
+        assert!(restored.endpoints()[0].peers[0].requires_psk);
+        assert!(SessionCredentials::default().materialize(&restored).is_err());
+        endpoint.peers[0].address = "changed.example".into();
+        draft.save_endpoint(true, endpoint)?;
+        assert!(session.materialize(&draft).is_err());
         Ok(())
     }
 

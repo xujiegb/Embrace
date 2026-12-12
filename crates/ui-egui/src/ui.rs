@@ -2,7 +2,7 @@ use eframe::egui::{self, Align, Color32, Frame, RichText, Stroke, Ui};
 use embrace_model::config::{Draft, FIELDS, Kind, Section};
 use embrace_model::outbound::{Outbound, Protocol, SsMethod, Transport, TransportKind, Reality, XhttpMode, XhttpVersion, Fingerprint};
 use embrace_model::credentials::SessionCredentials;
-use embrace_model::endpoint::{Endpoint, Peer};
+use embrace_model::endpoint::{Amnezia, Endpoint, Header, HeaderRange, Headers, Junk, Paddings, Peer};
 use embrace_model::group::{Group, GroupKind};
 use embrace_model::policy::PolicyPage;
 use embrace_model::workspace::WorkspaceDraft;
@@ -21,7 +21,7 @@ pub struct Embrace {
     node_editor: Option<(bool, Outbound)>,
     node_error: Option<String>,
     endpoint_editor: Option<(bool, Endpoint)>,
-    endpoint_key: Option<(String, String)>,
+    endpoint_key: Option<(String, String, Vec<Option<String>>)>,
     endpoint_error: Option<String>,
     credentials: SessionCredentials,
     credential_editor: Option<(String, String, String, String)>,
@@ -622,10 +622,64 @@ impl Embrace {
         if ui.button(lang.text("Add CIDR", "添加 CIDR")).clicked() { values.push(String::new()); }
     }
 
+    fn amnezia_editor(ui: &mut Ui, value: &mut Option<Amnezia>, lang: Language) {
+        ui.separator();
+        let mut enabled = value.is_some();
+        if ui.checkbox(&mut enabled, "AmneziaWG").changed() { *value = enabled.then(Amnezia::default); }
+        let Some(awg) = value else { return };
+        ui.label(lang.text("Basic parameters; advanced fields are not yet supported.", "基础参数；暂不支持高级字段。"));
+        let mut junk = awg.junk.is_some();
+        if ui.checkbox(&mut junk, "Jc / Jmin / Jmax").changed() {
+            awg.junk = junk.then(Junk::default);
+        }
+        if let Some(junk) = &mut awg.junk {
+            ui.add(egui::DragValue::new(&mut junk.count).range(0..=128).prefix("Jc "));
+            ui.add(egui::DragValue::new(&mut junk.min_bytes).prefix("Jmin "));
+            ui.add(egui::DragValue::new(&mut junk.max_bytes).prefix("Jmax "));
+        }
+        let mut paddings = awg.paddings.is_some();
+        if ui.checkbox(&mut paddings, "S1–S4").changed() { awg.paddings = paddings.then(Paddings::default); }
+        if let Some(p) = &mut awg.paddings {
+            for (label, field) in [("S1", &mut p.init_bytes), ("S2", &mut p.response_bytes), ("S3", &mut p.cookie_bytes), ("S4", &mut p.transport_bytes)] {
+                let mut explicit = field.is_some();
+                if ui.checkbox(&mut explicit, label).changed() { *field = explicit.then_some(0); }
+                if let Some(bytes) = field { ui.add(egui::DragValue::new(bytes)); }
+            }
+        }
+        let mut headers = awg.headers.is_some();
+        if ui.checkbox(&mut headers, "H1–H4").changed() { awg.headers = headers.then(Headers::default); }
+        if let Some(h) = &mut awg.headers {
+            for (index, field) in [&mut h.init, &mut h.response, &mut h.cookie, &mut h.transport].into_iter().enumerate() {
+                ui.push_id(("awg-header", index), |ui| {
+                    let mut explicit = field.is_some();
+                    if ui.checkbox(&mut explicit, format!("H{}", index + 1)).changed() {
+                        *field = explicit.then_some(Header::Single(index as u32 + 1));
+                    }
+                    if let Some(header) = field {
+                        let mut range = matches!(header, Header::Range(_));
+                        if ui.checkbox(&mut range, lang.text("Range", "区间")).changed() {
+                            *header = match *header {
+                                Header::Single(n) => Header::Range(HeaderRange { min: n, max: n }),
+                                Header::Range(r) => Header::Single(r.min),
+                            };
+                        }
+                        match header {
+                            Header::Single(n) => { ui.add(egui::DragValue::new(n)); }
+                            Header::Range(r) => {
+                                ui.add(egui::DragValue::new(&mut r.min).prefix("Min "));
+                                ui.add(egui::DragValue::new(&mut r.max).prefix("Max "));
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
+
     fn endpoint_editor(&mut self, ui: &mut Ui) {
         let lang = self.state.language;
-        ui.label(RichText::new(lang.text("WireGuard / WARP endpoints", "WireGuard / WARP 对等端点")).strong());
-        ui.label(lang.text("Client subset; private keys are session-only. No live tunnel.", "仅客户端配置子集，私钥仅在会话中保存，尚未建立隧道。"));
+        ui.label(RichText::new(lang.text("WireGuard / WARP / AmneziaWG endpoints", "WireGuard / WARP / AmneziaWG 对等端点")).strong());
+        ui.label(lang.text("Client subset; private keys and PSKs are session-only. No live tunnel.", "仅客户端配置子集，私钥与预共享密钥仅在会话中保存，尚未建立隧道。"));
         if self.endpoint_editor.is_none() && ui.button(lang.text("Add endpoint", "新增端点")).clicked() {
             self.endpoint_key = None;
             self.endpoint_editor = Some((false, Endpoint::default()));
@@ -639,12 +693,12 @@ impl Embrace {
             ui.push_id(("endpoint", &endpoint.tag), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(if endpoint.name.is_empty() { &endpoint.tag } else { &endpoint.name });
-                    ui.label(if self.credentials.endpoint_ready(endpoint) { lang.text("Key set", "已设置私钥") } else { lang.text("Key missing", "缺少私钥") });
+                    ui.label(if self.credentials.endpoint_ready(endpoint) { lang.text("Credentials set", "已设置凭据") } else { lang.text("Credentials missing", "缺少凭据") });
                     if self.endpoint_editor.is_none() {
                         if ui.button(lang.text("Edit", "编辑")).clicked() { edit = Some(endpoint.clone()); }
                         if ui.button(lang.text("Remove", "移除")).clicked() { remove = Some(endpoint.tag.clone()); }
-                        if ui.button(lang.text("Set private key", "设置私钥")).clicked() { key = Some(endpoint.tag.clone()); }
-                        if ui.button(lang.text("Clear private key", "清除私钥")).clicked() { clear = Some(endpoint.tag.clone()); }
+                        if ui.button(lang.text("Set credentials", "设置凭据")).clicked() { key = Some(endpoint.tag.clone()); }
+                        if ui.button(lang.text("Clear credentials", "清除凭据")).clicked() { clear = Some(endpoint.tag.clone()); }
                     }
                 });
             });
@@ -653,7 +707,11 @@ impl Embrace {
             self.credentials.remove(&tag);
             self.endpoint_key = None;
         }
-        if let Some(tag) = key { self.endpoint_key = Some((tag, String::new())); }
+        if let Some(tag) = key
+            && let Some(endpoint) = self.draft.endpoints().iter().find(|endpoint| endpoint.tag == tag) {
+            let psks = endpoint.peers.iter().map(|peer| peer.requires_psk.then(String::new)).collect();
+            self.endpoint_key = Some((tag, String::new(), psks));
+        }
         if let Some(endpoint) = edit {
             self.endpoint_editor = Some((true, endpoint));
             self.endpoint_key = None;
@@ -686,6 +744,7 @@ impl Embrace {
                         ui.text_edit_singleline(&mut peer.address);
                         ui.label(lang.text("Port", "端口"));
                         ui.add(egui::DragValue::new(&mut peer.port).range(1..=65535));
+                        ui.checkbox(&mut peer.requires_psk, lang.text("Require preshared key (session only)", "需要预共享密钥（仅会话）"));
                         ui.label("Allowed IPs");
                         Self::cidr_list(ui, &mut peer.allowed_ips, lang);
                         let mut keepalive = peer.keepalive.is_some();
@@ -703,6 +762,7 @@ impl Embrace {
                 if ui.button(lang.text("Add peer", "新增对等节点")).clicked() {
                     endpoint.peers.push(Peer { port: 51820, ..Default::default() });
                 }
+                Self::amnezia_editor(ui, &mut endpoint.amnezia, lang);
             });
             if ui.button(lang.text("Keep in draft", "加入草稿")).clicked() {
                 match self.draft.save_endpoint(*editing, endpoint.clone()) {
@@ -711,14 +771,22 @@ impl Embrace {
                 }
             } else if ui.button(lang.text("Cancel", "取消")).clicked() { self.endpoint_editor = None; }
         }
-        if let Some((tag, input)) = &mut self.endpoint_key {
+        if let Some((tag, input, psks)) = &mut self.endpoint_key {
             let mut close = false;
             if let Some(endpoint) = self.draft.endpoints().iter().find(|endpoint| endpoint.tag == *tag) {
                 ui.push_id(("endpoint-key", tag.as_str()), |ui| {
                     ui.label(lang.text("Session private key", "会话私钥"));
                     credential_input(ui, input, 64);
+                    for (index, psk) in psks.iter_mut().enumerate() {
+                        if let Some(psk) = psk {
+                            ui.push_id(index, |ui| {
+                                ui.label(format!("Peer {} PSK", index + 1));
+                                credential_input(ui, psk, 64);
+                            });
+                        }
+                    }
                     if ui.button(lang.text("Keep for this session", "仅本次会话保存")).clicked() {
-                        match self.credentials.set_endpoint(endpoint, std::mem::take(input)) {
+                        match self.credentials.set_endpoint_with_psks(endpoint, std::mem::take(input), psks.iter_mut().map(|psk| psk.as_mut().map(std::mem::take)).collect()) {
                             Ok(()) => { close = true; self.endpoint_error = None; }
                             Err(error) => self.endpoint_error = Some(error.into()),
                         }
