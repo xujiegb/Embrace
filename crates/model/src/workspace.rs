@@ -1,8 +1,15 @@
 //! Versioned persistence format for local, credential-free configuration drafts.
-use std::{collections::BTreeMap, num::NonZeroU64};
+use std::{collections::{BTreeMap, BTreeSet}, num::NonZeroU64};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use crate::{config::Draft, outbound::{Outbound, Outbounds}, group::{self, Group}, policy::{Policy, PolicyPage}, endpoint::Endpoint};
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Subscription {
+    pub id: String,
+    pub members: Vec<String>,
+}
 
 #[derive(Default)]
 pub struct WorkspaceDraft {
@@ -13,6 +20,7 @@ pub struct WorkspaceDraft {
     groups: Vec<Group>,
     policy: Policy,
     endpoints: Vec<Endpoint>,
+    subscriptions: Vec<Subscription>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -29,6 +37,8 @@ struct Stored {
     policy: Policy,
     #[serde(default)]
     endpoints: Vec<Endpoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    subscriptions: Vec<Subscription>,
 }
 
 impl WorkspaceDraft {
@@ -42,6 +52,7 @@ impl WorkspaceDraft {
             groups: self.groups.clone(),
             policy: self.policy.clone(),
             endpoints: self.endpoints.clone(),
+            subscriptions: self.subscriptions.clone(),
         }).map_err(|e| e.to_string())
     }
 
@@ -57,9 +68,71 @@ impl WorkspaceDraft {
             groups: saved.groups,
             policy: saved.policy,
             endpoints: saved.endpoints,
+            subscriptions: saved.subscriptions,
         };
         draft.native_json()?;
         Ok(draft)
+    }
+
+    pub fn subscriptions(&self) -> &[Subscription] { &self.subscriptions }
+
+    pub fn subscription_owner(&self, tag: &str) -> Option<&str> {
+        self.subscriptions.iter().find(|source| source.members.iter().any(|member| member == tag)).map(|source| source.id.as_str())
+    }
+
+    pub fn add_subscription(&mut self) -> Result<String, String> {
+        let mut index = 0u64;
+        loop {
+            index = index.checked_add(1).ok_or("Subscription ID space exhausted")?;
+            let id = format!("sub-{index}");
+            if !self.subscriptions.iter().any(|source| source.id == id) {
+                self.subscriptions.push(Subscription { id: id.clone(), members: Vec::new() });
+                return Ok(id);
+            }
+        }
+    }
+
+    /// Detach the subscription without deleting its nodes or changing references.
+    pub fn detach_subscription(&mut self, id: &str) -> Result<(), String> {
+        let index = self.subscriptions.iter().position(|source| source.id == id).ok_or("Subscription no longer exists")?;
+        self.subscriptions.remove(index);
+        Ok(())
+    }
+
+    fn validate_subscriptions(outbounds: &Outbounds, subscriptions: &[Subscription]) -> Result<(), String> {
+        let tags: BTreeSet<_> = outbounds.entries().iter().map(|entry| entry.tag.as_str()).collect();
+        let mut ids = BTreeSet::new();
+        let mut owned = BTreeSet::new();
+        for source in subscriptions {
+            if source.id.is_empty() || source.id.len() > 64 || !source.id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                || !ids.insert(source.id.as_str()) { return Err("Invalid or duplicate subscription ID".into()); }
+            for tag in &source.members {
+                if !tags.contains(tag.as_str()) || !owned.insert(tag.as_str()) {
+                    return Err("Missing or multiply owned subscription node".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn subscription_candidate(&self, id: &str, profiles: Vec<Outbound>) -> Result<(Outbounds, Vec<Subscription>), String> {
+        let source = self.subscriptions.iter().find(|source| source.id == id).ok_or("Subscription no longer exists")?;
+        let old: BTreeSet<_> = source.members.iter().map(String::as_str).collect();
+        let mut all: Vec<_> = self.outbounds.entries().iter().filter(|entry| !old.contains(entry.tag.as_str())).cloned().collect();
+        let mut subscriptions = self.subscriptions.clone();
+        let source = subscriptions.iter_mut().find(|source| source.id == id).ok_or("Subscription no longer exists")?;
+        source.members = profiles.iter().map(|profile| profile.tag.clone()).collect();
+        all.extend(profiles);
+        let candidate = Outbounds::from_entries(all)?;
+        Self::validate_subscriptions(&candidate, &subscriptions)?;
+        group::validate(&candidate, &self.groups, &self.endpoints)?;
+        self.policy.validate(&candidate, &self.groups, &self.endpoints)?;
+        Ok((candidate, subscriptions))
+    }
+
+    pub(crate) fn apply_subscription(&mut self, outbounds: Outbounds, subscriptions: Vec<Subscription>) {
+        self.outbounds = outbounds;
+        self.subscriptions = subscriptions;
     }
 
     pub fn groups(&self) -> &[Group] {
@@ -80,6 +153,7 @@ impl WorkspaceDraft {
     }
 
     pub fn save_outbound(&mut self, editing: bool, entry: Outbound) -> Result<(), String> {
+        if editing && self.subscription_owner(&entry.tag).is_some() { return Err("Refresh the subscription instead of editing a managed node".into()); }
         if self.endpoints.iter().any(|endpoint| endpoint.tag == entry.tag) {
             return Err("Tag already belongs to an endpoint".into());
         }
@@ -118,6 +192,7 @@ impl WorkspaceDraft {
         if outbound_index.is_none() && group_index.is_none() {
             return Err("Tag no longer exists".into());
         }
+        if self.subscription_owner(old).is_some() { return Err("Cannot rename a subscription-managed node".into()); }
         if old == new {
             return Ok(());
         }
@@ -167,6 +242,7 @@ impl WorkspaceDraft {
     }
 
     pub fn remove_outbound(&mut self, tag: &str) -> Result<(), String> {
+        if self.subscription_owner(tag).is_some() { return Err("Refresh the subscription instead of removing a managed node".into()); }
         self.ensure_unreferenced(tag)?;
         self.outbounds.remove(tag);
         Ok(())
@@ -225,6 +301,7 @@ impl WorkspaceDraft {
             return Err("Invalid import batch ID in draft".into());
         }
         let mut value = self.general.json()?;
+        Self::validate_subscriptions(&self.outbounds, &self.subscriptions)?;
         group::validate(&self.outbounds, &self.groups, &self.endpoints)?;
         self.policy.validate(&self.outbounds, &self.groups, &self.endpoints)?;
         if !self.endpoints.is_empty() {

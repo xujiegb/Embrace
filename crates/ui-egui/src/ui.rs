@@ -12,6 +12,7 @@ use embrace_model::{CoreState, Language, Layout, Page, Preview, Role, SAMPLE_NOD
 mod backup;
 mod rename;
 mod share_import;
+mod subscription;
 
 #[derive(Default)]
 pub struct Embrace {
@@ -20,6 +21,7 @@ pub struct Embrace {
     restore: Option<backup::Restore>,
     rename: Option<rename::Rename>,
     share_import: Option<share_import::Import>,
+    subscription_refresh: Option<subscription::Refresh>,
     batch_filter: Option<std::num::NonZeroU64>,
     store: Option<Store>,
     message: Option<String>,
@@ -76,6 +78,7 @@ impl Embrace {
         self.rename = None;
         self.credentials.clear();
         self.share_import = None;
+        self.subscription_refresh = None;
         self.batch_filter = None;
         self.credential_editor = None;
         self.node_editor = None;
@@ -395,6 +398,7 @@ impl Embrace {
         }
         let filter = self.batch_filter;
         for entry in rows.iter().filter(|row| filter.is_none() || row.import_batch == filter) {
+            let owner = self.draft.subscription_owner(&entry.tag);
             ui.push_id(&entry.tag, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(if entry.name.is_empty() { &entry.tag } else { &entry.name });
@@ -415,13 +419,14 @@ impl Embrace {
                             clear_tag = Some(entry.tag.clone());
                         }
                     }
-                    if self.node_editor.is_none() && ui.button(lang.text("Edit", "编辑")).clicked() {
+                    if let Some(owner) = owner { ui.label(owner); }
+                    if self.node_editor.is_none() && ui.add_enabled(owner.is_none(), egui::Button::new(lang.text("Edit", "编辑"))).clicked() {
                         edit = Some(entry.clone());
                     }
-                    if rename::rename_button(ui, lang.text("Rename outbound tag…", "重命名出站标签…"), can_rename, lang) {
+                    if rename::rename_button(ui, lang.text("Rename outbound tag…", "重命名出站标签…"), can_rename && owner.is_none(), lang) {
                         self.rename = Some(rename::Rename::new(&entry.tag, true));
                     }
-                    if self.node_editor.is_none() && ui.button(lang.text("Remove from draft", "从草稿移除")).clicked() {
+                    if self.node_editor.is_none() && ui.add_enabled(owner.is_none(), egui::Button::new(lang.text("Remove from draft", "从草稿移除"))).clicked() {
                         remove = Some(entry.tag.clone());
                     }
                 });
@@ -1213,6 +1218,7 @@ impl Embrace {
         match self.state.page {
             Page::Home => self.home(ui),
             Page::Nodes => self.nodes(ui),
+            Page::Subscriptions => self.subscriptions_page(ui),
             Page::Settings => self.settings(ui),
             Page::Update => {
                 ui.label(self.t("Sample notice; no update is downloaded.", "模拟更新提示，不会下载更新。"));
@@ -1229,6 +1235,7 @@ impl Embrace {
         self.restore_dialog(ui.ctx());
         self.rename_dialog(ui.ctx());
         self.share_dialog(ui.ctx());
+        self.subscription_dialog(ui.ctx());
         let layout = Layout::for_width(ui.available_width(), self.state.television);
         let compact = layout == Layout::Compact;
         let tv = layout == Layout::Television;

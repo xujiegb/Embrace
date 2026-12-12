@@ -1,7 +1,7 @@
 //! Strict, offline subset of common share links. Unknown options are rejected
 //! rather than silently changing the connection. Never log input or errors from parsers.
 use std::{collections::{BTreeMap, BTreeSet}, net::IpAddr, num::NonZeroU64};
-use crate::{credentials::SessionCredentials, outbound::{Fingerprint, Outbound, Protocol, Reality, SsMethod, Transport, TransportKind, XhttpMode, XhttpVersion}, workspace::WorkspaceDraft};
+use crate::{credentials::SessionCredentials, outbound::{Fingerprint, Outbound, Protocol, Reality, SsMethod, Transport, TransportKind, XhttpMode, XhttpVersion}, workspace::{WorkspaceDraft, Subscription}, outbound::Outbounds};
 
 const MAX_BYTES: usize = 256 * 1024;
 const MAX_LINKS: usize = 256;
@@ -330,7 +330,82 @@ fn parse(line: &str) -> Result<Imported, &'static str> {
     Ok(Imported { profile, primary, password, short_id })
 }
 
+/// Snapshot-bound subscription replacement plan. No serialization of credentials.
+pub struct SubscriptionUpdate {
+    snapshot: String,
+    outbounds: Outbounds,
+    subscriptions: Vec<Subscription>,
+    staged: SessionCredentials,
+    removed: Vec<String>,
+    retained: usize,
+    added: usize,
+}
+
+fn identity(profile: &Outbound) -> Result<String, String> {
+    let mut value = profile.native_json()?;
+    let object = value.as_object_mut().ok_or("Invalid outbound metadata")?;
+    object.remove("tag");
+    object.remove("name");
+    serde_json::to_string(&value).map_err(|_| "Cannot compare node metadata".into())
+}
+
+impl SubscriptionUpdate {
+    pub fn counts(&self) -> (usize, usize, usize) { (self.retained, self.added, self.removed.len()) }
+
+    pub fn commit(self, draft: &mut WorkspaceDraft, credentials: &mut SessionCredentials) -> Result<(), String> {
+        if draft.encode()? != self.snapshot { return Err("Workspace changed; review the subscription again".into()); }
+        draft.apply_subscription(self.outbounds, self.subscriptions);
+        for tag in self.removed { credentials.remove(&tag); }
+        credentials.merge_imported(self.staged);
+        Ok(())
+    }
+}
+
 impl Batch {
+    /// Match by exact non-secret connection configuration, excluding display name
+    /// and tag. Refuse ambiguous matches; never guess based on server address alone.
+    pub fn review_subscription(self, draft: &WorkspaceDraft, id: &str) -> Result<SubscriptionUpdate, String> {
+        let snapshot = draft.encode()?;
+        let source = draft.subscriptions().iter().find(|source| source.id == id).ok_or("Subscription no longer exists")?;
+        let mut old = BTreeMap::new();
+        let old_tags: BTreeSet<_> = source.members.iter().map(String::as_str).collect();
+        for profile in draft.outbounds.entries().iter().filter(|profile| old_tags.contains(profile.tag.as_str())) {
+            if old.insert(identity(profile)?, profile.tag.as_str()).is_some() {
+                return Err("Ambiguous previous subscription node identity".into());
+            }
+        }
+        let mut used: BTreeSet<String> = draft.outbounds.entries().iter().map(|p| p.tag.clone())
+            .chain(draft.groups().iter().map(|g| g.tag.clone()))
+            .chain(draft.endpoints().iter().map(|e| e.tag.clone())).collect();
+        let mut seen = BTreeSet::new();
+        let mut profiles = Vec::with_capacity(self.len());
+        let mut staged = SessionCredentials::default();
+        let mut retained = 0;
+        let mut added = 0;
+        let mut index = 0u64;
+        for Imported { mut profile, primary, password, short_id } in self.entries {
+            let key = identity(&profile)?;
+            if !seen.insert(key.clone()) { return Err("Ambiguous duplicate subscription node identity".into()); }
+            if let Some(tag) = old.remove(&key) {
+                profile.tag = tag.to_owned();
+                retained += 1;
+            } else {
+                loop {
+                    index = index.checked_add(1).ok_or("Subscription tag space exhausted")?;
+                    let tag = format!("{id}-{index}");
+                    if used.insert(tag.clone()) { profile.tag = tag; break; }
+                }
+                added += 1;
+            }
+            staged.set_with_options(&profile, primary, password, short_id)?;
+            profiles.push(profile);
+        }
+        let removed = old.into_values().map(str::to_owned).collect();
+        let (outbounds, subscriptions) = draft.subscription_candidate(id, profiles)?;
+        Ok(SubscriptionUpdate { snapshot, outbounds, subscriptions, staged, removed, retained, added })
+    }
+
+
     /// Accept a bounded newline-delimited list, or reject the entire batch.
     pub fn parse(raw: &str) -> Result<Self, String> {
         if raw.len() > MAX_BYTES { return Err("Import exceeds 256 KiB".into()); }
@@ -478,6 +553,64 @@ mod tests {
         }
         assert_eq!(base64("Zg==")?, "f");
         assert_eq!(base64("Zg")?, "f");
+        Ok(())
+    }
+
+    #[test]
+    fn successful_refresh_removes_only_owned_nodes_and_credentials() -> Result<(), String> {
+        let mut draft = WorkspaceDraft::default();
+        let mut session = SessionCredentials::default();
+        let id = draft.add_subscription()?;
+        let other = draft.add_subscription()?;
+        Batch::parse("trojan://first@example.org:443?security=tls\ntrojan://second@example.net:443?security=tls")?
+            .review_subscription(&draft, &id)?.commit(&mut draft, &mut session)?;
+        Batch::parse("trojan://other-secret@example.com:443?security=tls")?
+            .review_subscription(&draft, &other)?.commit(&mut draft, &mut session)?;
+        let old = draft.outbounds.entries()[0].clone();
+        let plan = Batch::parse("trojan://second@example.net:443?security=tls\ntrojan://third@example.test:443?security=tls")?
+            .review_subscription(&draft, &id)?;
+        assert_eq!(plan.counts(), (1, 1, 1));
+        plan.commit(&mut draft, &mut session)?;
+        assert!(!session.ready(&old));
+        assert!(draft.outbounds.entries().iter().all(|p| p.tag != old.tag));
+        assert_eq!(draft.subscriptions()[1].members.len(), 1);
+        let value = session.materialize(&draft)?.to_string();
+        assert!(value.contains("other-secret") && value.contains("third"));
+        assert!(!value.contains("\"password\":\"first\""));
+        Ok(())
+    }
+
+    #[test]
+    fn subscription_refresh_preserves_tags_and_manual_nodes() -> Result<(), String> {
+        let mut draft = WorkspaceDraft::default();
+        let mut session = SessionCredentials::default();
+        draft.save_outbound(false, Outbound { tag: "manual".into(), ..Default::default() })?;
+        let id = draft.add_subscription()?;
+        let first = Batch::parse("trojan://old-secret@example.org:443?security=tls#old")?.review_subscription(&draft, &id)?;
+        assert_eq!(first.counts(), (0, 1, 0));
+        first.commit(&mut draft, &mut session)?;
+        let tag = draft.subscriptions()[0].members[0].clone();
+        draft.save_group(false, crate::group::Group { tag: "select".into(), members: vec![tag.clone()], ..Default::default() })?;
+        assert!(draft.remove_outbound(&tag).is_err());
+        assert!(draft.rename_tag(&tag, "renamed").is_err());
+        let before = draft.encode()?;
+        assert!(Batch::parse("trojan://new-secret@other.example:443?security=tls")?.review_subscription(&draft, &id).is_err());
+        assert_eq!(draft.encode()?, before);
+        let plan = Batch::parse("trojan://new-secret@example.org:443?security=tls#renamed")?.review_subscription(&draft, &id)?;
+        assert_eq!(plan.counts(), (1, 0, 0));
+        plan.commit(&mut draft, &mut session)?;
+        assert_eq!(draft.subscriptions()[0].members[0], tag);
+        assert_eq!(session.materialize(&draft)?["outbound"][1]["settings"]["password"], "new-secret");
+        assert!(draft.outbounds.entries().iter().any(|p| p.tag == "manual"));
+        assert!(!draft.encode()?.contains("new-secret"));
+        assert_eq!(WorkspaceDraft::decode(&draft.encode()?)?.subscriptions()[0].members[0], tag);
+        let duplicate = "trojan://a@example.org:443?security=tls\ntrojan://b@example.org:443?security=tls";
+        assert!(Batch::parse(duplicate)?.review_subscription(&draft, &id).is_err());
+        let stale = Batch::parse("trojan://third-secret@example.org:443?security=tls")?.review_subscription(&draft, &id)?;
+        draft.add_subscription()?;
+        assert!(stale.commit(&mut draft, &mut session).is_err());
+        draft.detach_subscription(&id)?;
+        assert!(draft.subscription_owner(&tag).is_none());
         Ok(())
     }
 
