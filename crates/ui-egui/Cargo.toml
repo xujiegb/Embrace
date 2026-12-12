@@ -1,0 +1,15 @@
+[package]
+name = "embrace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+embrace-model = { path = "../model" }
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "system_fonts"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["wayland", "x11"] }
+
+[lints]
+workspace = true
