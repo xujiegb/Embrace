@@ -1,16 +1,71 @@
 use eframe::egui::{self, Align, Color32, Frame, RichText, Stroke, Ui};
-use embrace_model::config::{Draft, FIELDS, Kind, Section};
+use embrace_model::config::{FIELDS, Kind, Section};
+use embrace_model::outbound::{Outbound, Protocol};
+use embrace_model::workspace::WorkspaceDraft;
+use embrace_storage::Store;
 use embrace_model::{CoreState, Language, Layout, Page, Preview, Role, SAMPLE_NODES, Theme};
 
 #[derive(Default)]
 pub struct Embrace {
     state: Preview,
-    draft: Draft,
+    draft: WorkspaceDraft,
+    store: Option<Store>,
+    message: Option<String>,
+    node_editor: Option<(bool, Outbound)>,
+    node_error: Option<String>,
     settings_section: Option<Section>,
     search: String,
 }
 
 impl Embrace {
+    pub fn new() -> Self {
+        let mut app = Self::default();
+        let path = std::env::var_os("EMBRACE_STATE_PATH").map(std::path::PathBuf::from)
+            .or_else(|| dirs::data_local_dir().map(|dir| dir.join("Embrace").join("drafts.redb")));
+        let result = path.ok_or_else(|| "No local data directory available".to_owned())
+            .and_then(|path| Store::open(&path))
+            .and_then(|store| {
+                let draft = store.load()?.unwrap_or_default();
+                Ok((store, draft))
+            });
+        match result {
+            Ok((store, draft)) => {
+                app.store = Some(store);
+                app.draft = draft;
+            }
+            Err(error) => app.message = Some(format!("Draft storage unavailable: {error}")),
+        }
+        app
+    }
+
+    fn draft_actions(&mut self, ui: &mut Ui) {
+        let lang = self.state.language;
+        match self.draft.native_json() {
+            Ok(value) => {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(lang.text("Copy Native JSON", "复制原生 JSON")).clicked() {
+                        match serde_json::to_string_pretty(&value) {
+                            Ok(json) => ui.ctx().copy_text(json),
+                            Err(error) => self.message = Some(error.to_string()),
+                        }
+                    }
+                    if ui.add_enabled(self.store.is_some(), egui::Button::new(lang.text("Save draft locally", "保存本地草稿"))).clicked() {
+                        if let Some(store) = &self.store {
+                            self.message = Some(match store.save(&self.draft) {
+                                Ok(()) => lang.text("Draft saved; not applied to Core.", "草稿已保存，未应用至 Core。").to_owned(),
+                                Err(error) => format!("Save failed: {error}"),
+                            });
+                        }
+                    }
+                });
+            }
+            Err(error) => { ui.colored_label(ui.visuals().error_fg_color, error); }
+        }
+        if let Some(message) = &self.message {
+            ui.label(message);
+        }
+    }
+
     fn t(&self, en: &'static str, zh: &'static str) -> &'static str {
         self.state.language.text(en, zh)
     }
@@ -173,6 +228,8 @@ impl Embrace {
     }
 
     fn nodes(&mut self, ui: &mut Ui) {
+        self.outbound_editor(ui);
+        ui.separator();
         ui.label(RichText::new(self.t("Sample nodes · not real connections", "示例节点 · 非真实连接")).weak());
         ui.add_space(8.0);
         ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search / 搜索"));
@@ -193,6 +250,82 @@ impl Embrace {
                 });
             ui.add_space(4.0);
         }
+    }
+
+    fn outbound_editor(&mut self, ui: &mut Ui) {
+        let lang = self.state.language;
+        ui.label(RichText::new(lang.text("Local outbound drafts", "本地出站草稿")).strong());
+        ui.label(RichText::new(lang.text("Direct and unauthenticated SOCKS5 only; not connected.", "仅直连及无认证 SOCKS5，尚未接入 Core。")).weak());
+        if self.node_editor.is_none() && ui.button(lang.text("Add outbound", "新增出站")).clicked() {
+            self.node_editor = Some((false, Outbound::default()));
+            self.node_error = None;
+        }
+        let mut edit = None;
+        let mut remove = None;
+        for entry in self.draft.outbounds.entries() {
+            ui.push_id(&entry.tag, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(if entry.name.is_empty() { &entry.tag } else { &entry.name });
+                    ui.label(RichText::new(format!("{} · {}", entry.tag, entry.protocol.label())).weak());
+                    if self.node_editor.is_none() && ui.button(lang.text("Edit", "编辑")).clicked() {
+                        edit = Some(entry.clone());
+                    }
+                    if self.node_editor.is_none() && ui.button(lang.text("Remove from draft", "从草稿移除")).clicked() {
+                        remove = Some(entry.tag.clone());
+                    }
+                });
+            });
+        }
+        if let Some(entry) = edit {
+            self.node_editor = Some((true, entry));
+            self.node_error = None;
+        }
+        if let Some(tag) = remove {
+            self.draft.outbounds.remove(&tag);
+        }
+        if let Some((editing, entry)) = &mut self.node_editor {
+            ui.label("Tag");
+            ui.add_enabled(!*editing, egui::TextEdit::singleline(&mut entry.tag));
+            ui.label(lang.text("Name", "名称"));
+            ui.text_edit_singleline(&mut entry.name);
+            let before = entry.protocol;
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut entry.protocol, Protocol::Direct, "Direct");
+                ui.selectable_value(&mut entry.protocol, Protocol::Socks, "SOCKS5");
+            });
+            if before != entry.protocol && entry.protocol == Protocol::Direct {
+                entry.address.clear();
+                entry.port.clear();
+            }
+            if entry.protocol == Protocol::Socks {
+                ui.label(lang.text("Server", "服务器"));
+                ui.text_edit_singleline(&mut entry.address);
+                ui.label(lang.text("Port", "端口"));
+                ui.text_edit_singleline(&mut entry.port);
+            }
+            let mut commit = false;
+            let mut cancel = false;
+            ui.horizontal(|ui| {
+                commit = ui.button(lang.text("Keep in draft", "加入草稿")).clicked();
+                cancel = ui.button(lang.text("Cancel", "取消")).clicked();
+            });
+            if commit {
+                match self.draft.outbounds.save(*editing, entry.clone()) {
+                    Ok(()) => {
+                        self.node_editor = None;
+                        self.node_error = None;
+                    }
+                    Err(error) => self.node_error = Some(error.to_owned()),
+                }
+            } else if cancel {
+                self.node_editor = None;
+                self.node_error = None;
+            }
+        }
+        if let Some(error) = &self.node_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        self.draft_actions(ui);
     }
 
     fn settings(&mut self, ui: &mut Ui) {
@@ -244,7 +377,8 @@ impl Embrace {
         ui.label(RichText::new(self.t("About", "关于")).strong());
         ui.label("Embrace 0.1.0 · BSD-3-Clause");
         ui.label("Weneed Core · Native JSON v1.0");
-        ui.label(RichText::new(self.t("Preview settings are not persisted yet.", "预览设置尚未持久化。")).weak());
+        ui.label(RichText::new(self.t("Appearance settings are not persisted yet.", "外观设置尚未持久化。")).weak());
+        self.draft_actions(ui);
     }
 
     fn config_section(&mut self, ui: &mut Ui, section: Section) {
@@ -261,11 +395,11 @@ impl Embrace {
                     .inner_margin(10).show(ui, |ui| {
                         ui.label(field.label(lang));
                         ui.label(RichText::new(field.path).small().weak());
-                        let mut explicit = self.draft.get(field).is_some();
+                        let mut explicit = self.draft.general.get(field).is_some();
                         if ui.checkbox(&mut explicit, lang.text("Override default", "覆盖默认值")).changed() {
-                            self.draft.set(field, explicit.then(|| field.default.to_owned()));
+                            self.draft.general.set(field, explicit.then(|| field.default.to_owned()));
                         }
-                        if let Some(raw) = self.draft.get(field) {
+                        if let Some(raw) = self.draft.general.get(field) {
                             let mut value = raw.to_owned();
                             match field.kind {
                                 Kind::Boolean => {
@@ -286,8 +420,8 @@ impl Embrace {
                                     ui.text_edit_singleline(&mut value);
                                 }
                             }
-                            if self.draft.get(field) != Some(value.as_str()) {
-                                self.draft.set(field, Some(value));
+                            if self.draft.general.get(field) != Some(value.as_str()) {
+                                self.draft.general.set(field, Some(value));
                             }
                         } else {
                             ui.label(RichText::new(format!("{}: {}", lang.text("Default", "默认"), field.default)).weak());
@@ -297,7 +431,7 @@ impl Embrace {
         }
         ui.separator();
         ui.label(self.t("Native JSON fragment", "原生 JSON 片段"));
-        match self.draft.json() {
+        match self.draft.general.json() {
             Ok(value) => {
                 let json = value.to_string();
                 if ui.button(self.t("Copy JSON", "复制 JSON")).clicked() {
@@ -308,6 +442,7 @@ impl Embrace {
             Err(error) => { ui.colored_label(ui.visuals().error_fg_color, error); }
         }
         ui.label(RichText::new(self.t("Core validation is still required.", "仍须由 Core 进行完整校验。")).weak());
+        self.draft_actions(ui);
     }
 
     fn content(&mut self, ui: &mut Ui) {

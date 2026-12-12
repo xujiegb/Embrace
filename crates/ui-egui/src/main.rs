@@ -17,6 +17,6 @@ fn main() -> eframe::Result {
 
     eframe::run_native("Embrace", options, Box::new(|cc| {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
-        Ok(Box::new(ui::Embrace::default()))
+        Ok(Box::new(ui::Embrace::new()))
     }))
 }

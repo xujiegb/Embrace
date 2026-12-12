@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+pub mod outbound;
+pub mod workspace;
 
 use std::collections::VecDeque;
 

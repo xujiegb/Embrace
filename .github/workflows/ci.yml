@@ -22,7 +22,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libgl1-mesa-dev libegl1-mesa-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libfontconfig1-dev
-      - run: cargo test -p embrace-model -p embrace-web
+      - run: cargo test -p embrace-model -p embrace-web -p embrace-storage
       - run: cargo check --workspace --all-targets
       - run: cargo run -p embrace-web -- --client > embrace-client.html
       - run: cargo run -p embrace-web -- --server > embrace-server.html

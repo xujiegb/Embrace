@@ -106,6 +106,21 @@ impl Draft {
         }
     }
 
+    pub fn values(&self) -> BTreeMap<String, String> {
+        self.values.iter().map(|(key, value)| ((*key).to_owned(), value.clone())).collect()
+    }
+
+    pub fn from_values(values: BTreeMap<String, String>) -> Result<Self, String> {
+        let mut draft = Self::default();
+        for (key, raw) in values {
+            let field = FIELDS.iter().find(|field| field.path == key)
+                .ok_or_else(|| format!("Unknown saved field: {key}"))?;
+            field.parse(&raw).map_err(|e| format!("{key}: {e}"))?;
+            draft.set(*field, Some(raw));
+        }
+        Ok(draft)
+    }
+
     /// Only a fragment, not a validated or startable Core configuration.
     pub fn json(&self) -> Result<Value, String> {
         let mut root = Map::new();

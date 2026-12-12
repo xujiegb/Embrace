@@ -1,0 +1,15 @@
+[package]
+name = "embrace-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+embrace-model = { path = "../model" }
+redb = "5.0.1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
