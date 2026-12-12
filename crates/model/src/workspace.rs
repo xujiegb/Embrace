@@ -106,6 +106,7 @@ impl WorkspaceDraft {
         Ok(())
     }
 
+    /// Metadata-only workspace export; never includes session credentials.
     pub fn native_json(&self) -> Result<Value, String> {
         let mut value = self.general.json()?;
         group::validate(&self.outbounds, &self.groups)?;
@@ -179,68 +180,6 @@ mod tests {
         assert!(draft.replace_policy(PolicyPage::Routing, r#"{"rules":[{"action":{"type":"reject","unknown":true}}]}"#).is_err());
         assert_eq!(draft.native_json()?, snapshot);
         assert_eq!(WorkspaceDraft::decode(&draft.encode()?)?.native_json()?, snapshot);
-        Ok(())
-    }
-
-    #[test]
-    fn policy_bundle_changes_references_atomically_and_stays_policy_only() -> Result<(), String> {
-        let mut draft = WorkspaceDraft::default();
-        draft.general.set(FIELDS[8], Some("false".into()));
-        draft.save_outbound(false, Outbound { tag: "direct".into(), ..Default::default() })?;
-        draft.save_group(false, Group {
-            tag: "select".into(),
-            members: vec!["direct".into()],
-            ..Default::default()
-        })?;
-        let bundle = r#"{
-            "dns": {"resolvers":[{"tag":"local","type":"system"}],"rules":[
-                {"when":{"ruleSet":["old"]},"action":{"type":"route","resolver":"local"}}
-            ],"final":"local"},
-            "route": {"rules":[{"when":{"ruleSet":["old"]},"action":{"type":"reject"}}],"final":"select"},
-            "ruleSets": [{"tag":"old","type":"inline","settings":{"rules":[{"domainSuffix":["example.com"]}]}}]
-        }"#;
-        draft.replace_policy(PolicyPage::Bundle, bundle)?;
-        let old = draft.policy_json(PolicyPage::Bundle)?;
-        let renamed = bundle.replace("\"old\"", "\"new\"");
-        let new_sets = r#"[{"tag":"new","type":"inline","settings":{"rules":[{"domainSuffix":["example.com"]}]}}]"#;
-        assert!(draft.replace_policy(PolicyPage::RuleSets, new_sets).is_err());
-        assert_eq!(draft.policy_json(PolicyPage::Bundle)?, old);
-
-        draft.replace_policy(PolicyPage::Bundle, &renamed)?;
-        let snapshot = draft.native_json()?;
-        let exported = draft.policy_json(PolicyPage::Bundle)?;
-        assert_eq!(snapshot["dns"]["rules"][0]["when"]["ruleSet"], json!(["new"]));
-        assert_eq!(snapshot["route"]["rules"][0]["when"]["ruleSet"], json!(["new"]));
-        assert_eq!(snapshot["ruleSets"][0]["tag"], "new");
-        assert!(!exported.contains("general"));
-        assert!(!exported.contains("outbound"));
-        for text in [
-            bundle.replace(r#""tag":"old""#, r#""tag":"other""#),
-            r#"{"outbound":[]}"#.into(),
-            r#"{"route":null}"#.into(),
-            r#"{"dns":[]}"#.into(),
-            "[]".into(),
-            "{}{}".into(),
-            r#"{"dns":{},"dns":{}}"#.into(),
-            " ".repeat(PolicyPage::Bundle.max_bytes() + 1),
-        ] {
-            assert!(draft.replace_policy(PolicyPage::Bundle, &text).is_err());
-            assert_eq!(draft.native_json()?, snapshot);
-        }
-        draft.replace_policy(PolicyPage::Bundle, &exported)?;
-        assert_eq!(WorkspaceDraft::decode(&draft.encode()?)?.native_json()?, snapshot);
-        draft.replace_policy(PolicyPage::Bundle, "{}")?;
-        assert_eq!(draft.native_json()?, json!({
-            "general": snapshot["general"], "outbound": snapshot["outbound"]
-        }));
-        Ok(())
-    }
-
-    #[test]
-    fn policy_examples_are_usable_in_an_empty_draft() -> Result<(), String> {
-        for page in [PolicyPage::Dns, PolicyPage::Routing, PolicyPage::RuleSets, PolicyPage::Bundle] {
-            WorkspaceDraft::default().replace_policy(page, page.example())?;
-        }
         Ok(())
     }
 

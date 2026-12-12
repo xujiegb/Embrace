@@ -1,6 +1,7 @@
 use eframe::egui::{self, Align, Color32, Frame, RichText, Stroke, Ui};
 use embrace_model::config::{Draft, FIELDS, Kind, Section};
 use embrace_model::outbound::{Outbound, Protocol};
+use embrace_model::credentials::SessionCredentials;
 use embrace_model::group::{Group, GroupKind};
 use embrace_model::policy::PolicyPage;
 use embrace_model::workspace::WorkspaceDraft;
@@ -15,6 +16,8 @@ pub struct Embrace {
     message: Option<String>,
     node_editor: Option<(bool, Outbound)>,
     node_error: Option<String>,
+    credentials: SessionCredentials,
+    credential_editor: Option<(String, String)>,
     group_editor: Option<(bool, Group)>,
     group_error: Option<String>,
     settings_section: Option<Section>,
@@ -47,7 +50,7 @@ impl Embrace {
 
     fn draft_actions(&mut self, ui: &mut Ui) {
         let lang = self.state.language;
-        if self.policy_pending() {
+        if self.policy_editor.as_ref().is_some_and(|(page, text)| self.draft.policy_json(*page).ok().as_deref() != Some(text.as_str())) {
             ui.label(lang.text("Keep or reset pending policy edits before saving the workspace.", "请先提交或重置策略编辑器中的修改，再保存工作区。"));
             return;
         }
@@ -57,6 +60,9 @@ impl Embrace {
                 "请先在节点页完成或取消正在编辑的内容，再保存或复制工作区。",
             ));
             return;
+        }
+        if self.draft.outbounds.entries().iter().any(|entry| entry.protocol.credential_key().is_some()) {
+            ui.label(lang.text("Workspace JSON excludes credentials; it is not a startable configuration.", "工作区 JSON 不含凭据，不能直接用于启动 Core。"));
         }
         match self.draft.native_json() {
             Ok(value) => {
@@ -87,12 +93,14 @@ impl Embrace {
                 match store.load() {
                     Ok(draft) => {
                         self.draft = draft.unwrap_or_default();
+                        self.credentials.clear();
+                        self.credential_editor = None;
                         self.policy_editor = None;
                         self.policy_message = None;
                         self.node_error = None;
                         self.group_error = None;
                         self.message = Some(
-                            lang.text("Restored local draft.", "已恢复本机草稿。")
+                            lang.text("Restored local draft; session credentials cleared.", "已恢复本机草稿，已清除会话凭据。")
                                 .to_owned(),
                         );
                     }
@@ -120,6 +128,7 @@ impl Embrace {
         if ui.selectable_label(self.state.page == page, title).clicked() {
             if self.state.page != page {
                 self.settings_section = None;
+                self.credential_editor = None;
             }
             self.state.navigate(page);
         }
@@ -303,18 +312,31 @@ impl Embrace {
     fn outbound_editor(&mut self, ui: &mut Ui) {
         let lang = self.state.language;
         ui.label(RichText::new(lang.text("Local outbound drafts", "本地出站草稿")).strong());
-        ui.label(RichText::new(lang.text("Direct and unauthenticated SOCKS5 only; not connected.", "仅直连及无认证 SOCKS5，尚未接入 Core。")).weak());
+        ui.label(RichText::new(lang.text("Basic TLS profiles and unauthenticated SOCKS5; not connected.", "基础 TLS 出站及无认证 SOCKS5，尚未接入 Core。")).weak());
+        ui.label(lang.text("Credentials are session-only, excluded from saved drafts and clipboard exports.", "凭据仅在本次会话有效，不写入草稿或剪贴板导出。"));
         if self.node_editor.is_none() && ui.button(lang.text("Add outbound", "新增出站")).clicked() {
+            self.credential_editor = None;
             self.node_editor = Some((false, Outbound::default()));
             self.node_error = None;
         }
         let mut edit = None;
         let mut remove = None;
+        let mut credential_tag = None;
+        let mut clear_tag = None;
         for entry in self.draft.outbounds.entries() {
             ui.push_id(&entry.tag, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(if entry.name.is_empty() { &entry.tag } else { &entry.name });
                     ui.label(RichText::new(format!("{} · {}", entry.tag, entry.protocol.label())).weak());
+                    if entry.protocol.credential_key().is_some() {
+                        ui.label(if self.credentials.ready(entry) { lang.text("Session credential set", "会话凭据已设置") } else { lang.text("Credential missing", "缺少凭据") });
+                        if self.node_editor.is_none() && ui.button(lang.text("Set credential", "设置凭据")).clicked() {
+                            credential_tag = Some(entry.tag.clone());
+                        }
+                        if self.credentials.ready(entry) && ui.button(lang.text("Clear credential", "清除凭据")).clicked() {
+                            clear_tag = Some(entry.tag.clone());
+                        }
+                    }
                     if self.node_editor.is_none() && ui.button(lang.text("Edit", "编辑")).clicked() {
                         edit = Some(entry.clone());
                     }
@@ -324,13 +346,26 @@ impl Embrace {
                 });
             });
         }
+        if let Some(tag) = clear_tag {
+            self.credentials.remove(&tag);
+            self.credential_editor = None;
+        }
+        if let Some(tag) = credential_tag {
+            self.credential_editor = Some((tag, String::new()));
+            self.node_error = None;
+        }
         if let Some(entry) = edit {
+            self.credential_editor = None;
             self.node_editor = Some((true, entry));
             self.node_error = None;
         }
         if let Some(tag) = remove {
             self.node_error = self.draft.remove_outbound(&tag).err();
-            if self.node_error.is_none() { self.changed(); }
+            if self.node_error.is_none() {
+                self.credentials.remove(&tag);
+                self.credential_editor = None;
+                self.changed();
+            }
         }
         if let Some((editing, entry)) = &mut self.node_editor {
             ui.label("Tag");
@@ -338,19 +373,28 @@ impl Embrace {
             ui.label(lang.text("Name", "名称"));
             ui.text_edit_singleline(&mut entry.name);
             let before = entry.protocol;
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut entry.protocol, Protocol::Direct, "Direct");
-                ui.selectable_value(&mut entry.protocol, Protocol::Socks, "SOCKS5");
+            egui::ComboBox::from_id_salt("protocol").selected_text(entry.protocol.label()).show_ui(ui, |ui| {
+                for protocol in Protocol::ALL {
+                    ui.selectable_value(&mut entry.protocol, protocol, protocol.label());
+                }
             });
             if before != entry.protocol && entry.protocol == Protocol::Direct {
                 entry.address.clear();
                 entry.port.clear();
             }
-            if entry.protocol == Protocol::Socks {
+            if !entry.protocol.requires_tls() {
+                entry.server_name.clear();
+            }
+            if entry.protocol != Protocol::Direct {
                 ui.label(lang.text("Server", "服务器"));
                 ui.text_edit_singleline(&mut entry.address);
                 ui.label(lang.text("Port", "端口"));
                 ui.text_edit_singleline(&mut entry.port);
+                if entry.protocol.requires_tls() {
+                    ui.label(lang.text("TLS server name (optional)", "TLS 服务端名称（可选）"));
+                    ui.text_edit_singleline(&mut entry.server_name);
+                    ui.label(lang.text("Certificate verification is required.", "强制校验证书。"));
+                }
             }
             let mut commit = false;
             let mut cancel = false;
@@ -361,6 +405,7 @@ impl Embrace {
             if commit {
                 match self.draft.save_outbound(*editing, entry.clone()) {
                     Ok(()) => {
+                        self.credentials.remove(&entry.tag);
                         self.node_editor = None;
                         self.changed();
                         self.node_error = None;
@@ -371,6 +416,30 @@ impl Embrace {
                 self.node_editor = None;
                 self.node_error = None;
             }
+        }
+        if let Some((tag, input)) = &mut self.credential_editor {
+            let mut close = false;
+            if let Some(entry) = self.draft.outbounds.entries().iter().find(|entry| entry.tag == *tag) {
+                ui.push_id(("session-secret", tag.as_str()), |ui| {
+                    ui.label(format!("{}: {}", lang.text("Session credential", "会话凭据"), tag));
+                    ui.label(if entry.protocol == Protocol::Vless { "UUID" } else { lang.text("Password", "密码") });
+                    ui.add(egui::TextEdit::singleline(input).password(true).char_limit(4096));
+                    ui.horizontal(|ui| {
+                        if ui.button(lang.text("Keep for this session", "仅本次会话保存")).clicked() {
+                            match self.credentials.set(entry, std::mem::take(input)) {
+                                Ok(()) => { self.node_error = None; close = true; }
+                                Err(error) => self.node_error = Some(error.to_owned()),
+                            }
+                        }
+                        if ui.button(lang.text("Cancel", "取消")).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            } else {
+                close = true;
+            }
+            if close { self.credential_editor = None; }
         }
         if let Some(error) = &self.node_error {
             ui.colored_label(ui.visuals().error_fg_color, error);
@@ -650,49 +719,22 @@ impl Embrace {
         self.draft_actions(ui);
     }
 
-    fn policy_pending(&self) -> bool {
-        self.policy_editor.as_ref().is_some_and(|(page, text)| {
-            self.draft.policy_json(*page).ok().as_deref() != Some(text.as_str())
-        })
-    }
-
-    fn policy_page(&mut self, ui: &mut Ui, section: PolicyPage) {
+    fn policy_page(&mut self, ui: &mut Ui, page: PolicyPage) {
         let lang = self.state.language;
-        let bundle = self.policy_editor.as_ref().is_some_and(|(page, _)| *page == PolicyPage::Bundle);
-        let mut page = if bundle { PolicyPage::Bundle } else { section };
-        let pending = self.policy_pending();
         ui.label(RichText::new(lang.text(
             "Native JSON draft editor. Only a small supported subset is accepted; no Core validation or network changes.",
             "原生 JSON 草稿编辑器。仅接受已支持的部分字段，不执行 Core 校验或网络变更。",
         )).weak());
-        if self.policy_editor.as_ref().is_some_and(|(current, _)| *current != page) && pending {
-            ui.label(lang.text(
-                "Another policy section has uncommitted changes. Return to it or discard its edits.",
-                "另一个策略编辑器有未提交的修改。请返回该编辑器，或放弃其中的修改。",
-            ));
-            if ui.button(lang.text("Discard previous editor and open this section", "放弃上个编辑器并打开此项")).clicked() {
-                self.policy_editor = None;
-                self.policy_message = None;
-            }
-            return;
-        }
-        let switch_label = if bundle {
-            lang.text("Edit this section only", "仅编辑此部分")
-        } else {
-            lang.text("Edit DNS, routing and rule sets together", "一起编辑 DNS、路由和规则集")
-        };
-        if ui.add_enabled(!pending, egui::Button::new(switch_label)).clicked() {
-            page = if bundle { section } else { PolicyPage::Bundle };
-            self.policy_message = None;
-        }
         ui.label(page.key());
-        if page == PolicyPage::Bundle {
-            ui.label(lang.text(
-                "Replace all three policy sections together. Omitted sections are cleared; general settings, outbounds and groups stay unchanged.",
-                "一次替换这三部分策略。省略的部分会清空；常规设置、出站和策略组不变。",
-            ));
-        }
         if self.policy_editor.as_ref().is_none_or(|(current, _)| *current != page) {
+            if let Some((other, text)) = &self.policy_editor
+                && self.draft.policy_json(*other).ok().as_deref() != Some(text.as_str()) {
+                ui.label(format!("{}: {}", lang.text("Uncommitted editor", "未提交的编辑器"), other.key()));
+                if ui.button(lang.text("Discard previous editor and open this section", "放弃上个编辑器并打开此项")).clicked() {
+                    self.policy_editor = None;
+                }
+                return;
+            }
             match self.draft.policy_json(page) {
                 Ok(json) => {
                     self.policy_editor = Some((page, json));
@@ -705,35 +747,26 @@ impl Embrace {
         }
         if let Some((_, text)) = &mut self.policy_editor {
             ui.horizontal_wrapped(|ui| {
-                if ui.add_enabled(!pending, egui::Button::new(lang.text("Load example", "载入示例"))).clicked() {
+                if ui.button(lang.text("Load example", "载入示例")).clicked() {
                     *text = page.example().to_owned();
                     self.policy_message = None;
                 }
-                if ui.add_enabled(!pending, egui::Button::new(lang.text("Copy policy JSON", "复制策略 JSON"))).clicked() {
-                    ui.ctx().copy_text(text.clone());
-                }
                 if ui.button(lang.text("Reset editor to draft", "从草稿重置编辑器")).clicked() {
                     match self.draft.policy_json(page) {
-                        Ok(json) => {
-                            *text = json;
-                            self.policy_message = None;
-                        }
+                        Ok(json) => *text = json,
                         Err(error) => self.policy_message = Some(error),
                     }
                 }
             });
             if ui.add(egui::TextEdit::multiline(text).font(egui::TextStyle::Monospace)
-                .desired_rows(12).desired_width(f32::INFINITY).char_limit(page.max_bytes())).changed() {
+                .desired_rows(12).desired_width(f32::INFINITY).char_limit(262144)).changed() {
                 self.policy_message = None;
             }
-            if ui.button(lang.text("Keep policy in draft", "加入配置草稿")).clicked() {
+            if ui.button(lang.text("Keep section in draft", "加入配置草稿")).clicked() {
                 match self.draft.replace_policy(page, text) {
                     Ok(()) => {
-                        self.policy_message = Some(lang.text("Policy accepted into draft.", "已加入草稿。").to_owned());
-                        match self.draft.policy_json(page) {
-                            Ok(json) => *text = json,
-                            Err(error) => self.policy_message = Some(error),
-                        }
+                        self.policy_message = Some(lang.text("Section accepted into draft.", "已加入草稿。").to_owned());
+                        self.policy_editor = None;
                         self.changed();
                     }
                     Err(error) => self.policy_message = Some(error),
@@ -837,26 +870,4 @@ mod tests {
             }
         }
     }
-
-    #[test]
-    fn pending_policy_bundle_remains_open_across_policy_pages() -> Result<(), String> {
-        let mut app = Embrace::default();
-        let ctx = egui::Context::default();
-        let example = PolicyPage::Bundle.example().to_owned();
-        app.policy_editor = Some((PolicyPage::Bundle, example.clone()));
-        assert!(app.policy_pending());
-        for page in [Page::Dns, Page::Routing, Page::RuleSets] {
-            app.state.navigate(page);
-            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.render(ui));
-            output.textures_delta.clear();
-            assert!(!output.shapes.is_empty());
-            assert!(matches!(&app.policy_editor, Some((PolicyPage::Bundle, raw)) if raw == &example));
-        }
-        // After applying an accepted bundle its canonical representation is not a pending edit.
-        app.draft.replace_policy(PolicyPage::Bundle, &example)?;
-        app.policy_editor = Some((PolicyPage::Bundle, app.draft.policy_json(PolicyPage::Bundle)?));
-        assert!(!app.policy_pending());
-        Ok(())
-    }
-
 }

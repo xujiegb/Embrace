@@ -68,6 +68,33 @@ mod tests {
     }
 
     #[test]
+    fn session_credential_is_not_in_redb_and_reopen_requires_reentry() -> Result<(), Box<dyn std::error::Error>> {
+        use embrace_model::{credentials::SessionCredentials, outbound::{Outbound, Protocol}};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("drafts.redb");
+        let store = Store::open(&path)?;
+        let mut draft = WorkspaceDraft::default();
+        let node = Outbound { tag: "tls".into(), protocol: Protocol::Trojan,
+            address: "example.com".into(), port: "443".into(), ..Default::default() };
+        let mut session = SessionCredentials::default();
+        session.set(&node, "fixture-session-password".into())?;
+        draft.save_outbound(false, node)?;
+        store.save(&draft)?;
+        {
+            let read = store.db.begin_read()?;
+            let table = read.open_table(DRAFTS)?;
+            let raw = table.get_owned(KEY)?.ok_or("Missing saved draft")?;
+            assert!(!raw.value().contains("fixture-session-password"));
+        }
+        drop(store);
+        let reopened = Store::open(&path)?;
+        let restored = reopened.load()?.ok_or("Missing saved draft")?;
+        assert!(SessionCredentials::default().materialize(&restored).is_err());
+        assert_eq!(restored.native_json()?, draft.native_json()?);
+        Ok(())
+    }
+
+    #[test]
     fn unsupported_saved_data_is_not_silently_replaced() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("drafts.redb");

@@ -1,4 +1,4 @@
-//! Credential-free outbound drafts. Full validation remains the Core's responsibility.
+//! Outbound metadata drafts. Credentials are deliberately excluded from serialization.
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -9,13 +9,46 @@ pub enum Protocol {
     #[default]
     Direct,
     Socks,
+    Http,
+    Vless,
+    Trojan,
+    Anytls,
 }
 
 impl Protocol {
+    pub const ALL: [Self; 6] = [Self::Direct, Self::Socks, Self::Http, Self::Vless, Self::Trojan, Self::Anytls];
+
+    pub fn requires_tls(self) -> bool {
+        matches!(self, Self::Http | Self::Vless | Self::Trojan | Self::Anytls)
+    }
+
+    pub fn credential_key(self) -> Option<&'static str> {
+        match self {
+            Self::Vless => Some("uuid"),
+            Self::Trojan | Self::Anytls => Some("password"),
+            _ => None,
+        }
+    }
+
+    pub fn native_name(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Socks => "socks",
+            Self::Http => "http",
+            Self::Vless => "vless",
+            Self::Trojan => "trojan",
+            Self::Anytls => "anytls",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Direct => "Direct",
             Self::Socks => "SOCKS5",
+            Self::Http => "HTTPS CONNECT",
+            Self::Vless => "VLESS / TLS",
+            Self::Trojan => "Trojan / TLS",
+            Self::Anytls => "AnyTLS",
         }
     }
 }
@@ -28,9 +61,12 @@ pub struct Outbound {
     pub protocol: Protocol,
     pub address: String,
     pub port: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub server_name: String,
 }
 
 impl Outbound {
+    /// A metadata-only fragment; it is not a runnable config for credential-bearing protocols.
     pub fn native_json(&self) -> Result<Value, &'static str> {
         if self.tag.is_empty() || self.tag.chars().any(|c| c.is_control() || c.is_whitespace()) {
             return Err("Tag must be nonempty without whitespace or control characters");
@@ -40,12 +76,12 @@ impl Outbound {
         }
         let mut value = match self.protocol {
             Protocol::Direct => {
-                if !self.address.is_empty() || !self.port.is_empty() {
+                if !self.address.is_empty() || !self.port.is_empty() || !self.server_name.is_empty() {
                     return Err("Direct cannot specify a server");
                 }
                 json!({"tag": self.tag, "protocol": "direct"})
             }
-            Protocol::Socks => {
+            protocol => {
                 if self.address.is_empty() || self.address.chars().any(|c| c.is_control() || c.is_whitespace())
                     || self.address.contains(['/', '@', '?', '#']) {
                     return Err("Expected a server IP address or hostname, not a URI");
@@ -57,7 +93,27 @@ impl Outbound {
                 if port == 0 {
                     return Err("Port must be in 1–65535");
                 }
-                json!({"tag": self.tag, "protocol": "socks", "server": {"address": self.address, "port": port}, "settings": {"version": "5"}})
+                let mut entry = json!({"tag": self.tag, "protocol": protocol.native_name(),
+                    "server": {"address": self.address, "port": port}});
+                if protocol == Protocol::Socks {
+                    entry["settings"] = json!({"version": "5"});
+                }
+                if protocol == Protocol::Http {
+                    entry["settings"] = json!({"httpVersion": "h1"});
+                }
+                if protocol.requires_tls() {
+                    if !self.server_name.is_empty() && (self.server_name.chars().any(|c| c.is_control() || c.is_whitespace())
+                        || self.server_name.contains(['/', '@', '?', '#', ':'])) {
+                        return Err("Invalid TLS server name");
+                    }
+                    entry["security"] = json!({"type": "tls"});
+                    if !self.server_name.is_empty() {
+                        entry["security"]["settings"] = json!({"serverName": self.server_name});
+                    }
+                } else if !self.server_name.is_empty() {
+                    return Err("This profile does not use TLS");
+                }
+                entry
             }
         };
         if !self.name.is_empty() {
