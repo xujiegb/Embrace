@@ -26,6 +26,10 @@ impl Protocol {
         matches!(self, Self::Http | Self::Vless | Self::Trojan | Self::Anytls | Self::Vmess | Self::Hysteria2 | Self::Tuic)
     }
 
+    pub fn supports_optional_tls(self) -> bool {
+        matches!(self, Self::Socks | Self::Shadowsocks)
+    }
+
     pub fn supports_reality(self) -> bool {
         matches!(self, Self::Vless | Self::Vmess | Self::Trojan | Self::Anytls)
     }
@@ -133,10 +137,12 @@ pub enum TransportKind {
     Httpupgrade,
     Grpc,
     Xhttp,
+    Quic,
+    Mkcp,
 }
 
 impl TransportKind {
-    pub const ALL: [Self; 5] = [Self::Tcp, Self::Ws, Self::Httpupgrade, Self::Grpc, Self::Xhttp];
+    pub const ALL: [Self; 7] = [Self::Tcp, Self::Ws, Self::Httpupgrade, Self::Grpc, Self::Xhttp, Self::Quic, Self::Mkcp];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -145,6 +151,8 @@ impl TransportKind {
             Self::Httpupgrade => "httpupgrade",
             Self::Grpc => "grpc",
             Self::Xhttp => "xhttp",
+            Self::Quic => "quic",
+            Self::Mkcp => "mkcp",
         }
     }
 }
@@ -207,6 +215,10 @@ pub struct Transport {
     pub xhttp_mode: Option<XhttpMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xhttp_version: Option<XhttpVersion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_keep_alive_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_idle_timeout_secs: Option<u32>,
 }
 
 impl Transport {
@@ -221,9 +233,19 @@ impl Transport {
         if let Some(version) = self.xhttp_version {
             value["settings"]["httpVersion"] = json!(version.name());
         }
-        if self.kind == TransportKind::Tcp {
+        if self.kind != TransportKind::Quic && (self.quic_keep_alive_secs.is_some() || self.quic_idle_timeout_secs.is_some()) {
+            return Err("QUIC timeouts are only valid for standalone QUIC");
+        }
+        if matches!(self.kind, TransportKind::Tcp | TransportKind::Quic | TransportKind::Mkcp) {
             if self.path.is_some() || self.host.is_some() || self.service_name.is_some() {
-                return Err("Plain TCP transport cannot have HTTP or gRPC fields");
+                return Err("TCP, QUIC and mKCP cannot have HTTP or gRPC fields");
+            }
+            if let Some(seconds) = self.quic_keep_alive_secs {
+                value["settings"]["keepAliveSecs"] = json!(seconds);
+            }
+            if let Some(seconds) = self.quic_idle_timeout_secs {
+                if seconds == 0 { return Err("QUIC idle timeout must be positive"); }
+                value["settings"]["maxIdleTimeoutSecs"] = json!(seconds);
             }
             return Ok(value);
         }
@@ -291,6 +313,32 @@ fn valid_reality_name(name: &str) -> bool {
             && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Fingerprint {
+    Rustls,
+    Golang,
+    Chrome,
+    Firefox,
+    Safari,
+    Randomized,
+}
+
+impl Fingerprint {
+    pub const ALL: [Self; 6] = [Self::Rustls, Self::Golang, Self::Chrome, Self::Firefox, Self::Safari, Self::Randomized];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Rustls => "rustls",
+            Self::Golang => "golang",
+            Self::Chrome => "chrome",
+            Self::Firefox => "firefox",
+            Self::Safari => "safari",
+            Self::Randomized => "randomized",
+        }
+    }
+}
+
 fn is_false(value: &bool) -> bool { !*value }
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -311,9 +359,23 @@ pub struct Outbound {
     pub reality: Option<Reality>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub vision: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tls_wrap: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<Fingerprint>,
 }
 
 impl Outbound {
+    pub fn uses_tls(&self) -> bool {
+        self.protocol.requires_tls() || (self.protocol.supports_optional_tls() && self.tls_wrap)
+    }
+
+    fn needs_tls13(&self) -> bool {
+        self.vision || matches!(self.protocol, Protocol::Hysteria2 | Protocol::Tuic)
+            || self.transport.as_ref().is_some_and(|t| t.kind == TransportKind::Quic
+                || (t.kind == TransportKind::Xhttp && t.xhttp_version == Some(XhttpVersion::H3)))
+    }
+
     /// A metadata-only fragment; it is not a runnable config for credential-bearing protocols.
     pub fn native_json(&self) -> Result<Value, &'static str> {
         if self.tag.is_empty() || self.tag.chars().any(|c| c.is_control() || c.is_whitespace()) {
@@ -327,6 +389,18 @@ impl Outbound {
         }
         if self.transport.is_some() && !self.protocol.supports_transport() {
             return Err("This protocol does not accept a transport object");
+        }
+        if self.tls_wrap && !self.protocol.supports_optional_tls() {
+            return Err("Optional TLS is not applicable to this protocol");
+        }
+        if self.fingerprint.is_some() && !self.uses_tls() {
+            return Err("Fingerprint requires TLS or REALITY");
+        }
+        if self.transport.as_ref().is_some_and(|t| matches!(t.kind, TransportKind::Quic | TransportKind::Mkcp)) && self.reality.is_some() {
+            return Err("QUIC and mKCP do not support REALITY");
+        }
+        if self.transport.as_ref().is_some_and(|t| t.kind == TransportKind::Quic) && !self.uses_tls() {
+            return Err("Standalone QUIC requires TLS");
         }
         if let Some(reality) = &self.reality {
             if !self.protocol.supports_reality() {
@@ -383,7 +457,7 @@ impl Outbound {
                 if protocol == Protocol::Vmess {
                     entry["settings"] = json!({"cipher": "auto"});
                 }
-                if protocol.requires_tls() {
+                if self.uses_tls() {
                     if !self.server_name.is_empty() && (self.server_name.chars().any(|c| c.is_control() || c.is_whitespace())
                         || self.server_name.contains(['/', '@', '?', '#', ':'])) {
                         return Err("Invalid TLS server name");
@@ -394,9 +468,12 @@ impl Outbound {
                     }
                     if let Some(reality) = &self.reality {
                         entry["security"]["settings"]["publicKey"] = json!(reality.public_key);
-                    } else if self.vision {
+                    } else if self.needs_tls13() {
                         entry["security"]["settings"]["minVersion"] = json!("1.3");
                         entry["security"]["settings"]["maxVersion"] = json!("1.3");
+                    }
+                    if let Some(fingerprint) = self.fingerprint {
+                        entry["security"]["settings"]["fingerprint"] = json!(fingerprint.name());
                     }
                     if self.vision {
                         entry["settings"]["flow"] = json!("vision");
@@ -474,6 +551,43 @@ mod tests {
         assert_eq!(nodes.native_json()?, vec![json!({"tag":"local","protocol":"direct","name":"Direct connection"})]);
         nodes.remove("local");
         assert!(nodes.entries().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn udp_transports_and_optional_tls() -> Result<(), &'static str> {
+        let mut node = Outbound { tag: "ss".into(), protocol: Protocol::Shadowsocks,
+            address: "example.com".into(), port: "443".into(), ss_method: Some(SsMethod::Aes128Gcm),
+            transport: Some(Transport { kind: TransportKind::Quic, quic_keep_alive_secs: Some(0),
+                quic_idle_timeout_secs: Some(30), ..Default::default() }), ..Default::default() };
+        assert!(node.native_json().is_err());
+        node.tls_wrap = true;
+        node.fingerprint = Some(Fingerprint::Rustls);
+        let value = node.native_json()?;
+        assert_eq!(value["transport"], json!({"type":"quic","settings":{"keepAliveSecs":0,"maxIdleTimeoutSecs":30}}));
+        assert_eq!(value["security"]["settings"], json!({"minVersion":"1.3","maxVersion":"1.3","fingerprint":"rustls"}));
+        if let Some(t) = &mut node.transport { t.quic_idle_timeout_secs = Some(0); }
+        assert!(node.native_json().is_err());
+        node.transport = Some(Transport { kind: TransportKind::Mkcp, ..Default::default() });
+        node.tls_wrap = false;
+        assert!(node.native_json().is_err());
+        node.fingerprint = None;
+        assert_eq!(node.native_json()?["transport"], json!({"type":"mkcp"}));
+        assert!(node.native_json()?.get("security").is_none());
+        node.protocol = Protocol::Vless;
+        node.ss_method = None;
+        node.server_name = "example.org".into();
+        node.reality = Some(Reality { public_key: format!("{}E", "A".repeat(42)) });
+        assert!(node.native_json().is_err());
+        node.transport = Some(Transport { kind: TransportKind::Quic, ..Default::default() });
+        assert!(node.native_json().is_err());
+        node.reality = None;
+        node.vision = true;
+        assert!(node.native_json().is_err());
+        node.vision = false;
+        assert_eq!(node.native_json()?["security"]["settings"]["minVersion"], "1.3");
+        node.transport = Some(Transport { kind: TransportKind::Mkcp, quic_keep_alive_secs: Some(0), ..Default::default() });
+        assert!(node.native_json().is_err());
         Ok(())
     }
 

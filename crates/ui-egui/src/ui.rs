@@ -1,6 +1,6 @@
 use eframe::egui::{self, Align, Color32, Frame, RichText, Stroke, Ui};
 use embrace_model::config::{Draft, FIELDS, Kind, Section};
-use embrace_model::outbound::{Outbound, Protocol, SsMethod, Transport, TransportKind, Reality, XhttpMode, XhttpVersion};
+use embrace_model::outbound::{Outbound, Protocol, SsMethod, Transport, TransportKind, Reality, XhttpMode, XhttpVersion, Fingerprint};
 use embrace_model::credentials::SessionCredentials;
 use embrace_model::group::{Group, GroupKind};
 use embrace_model::policy::PolicyPage;
@@ -320,6 +320,16 @@ impl Embrace {
         }
     }
 
+    fn optional_seconds(ui: &mut Ui, label: &str, value: &mut Option<u32>, initial: u32, min: u32) {
+        let mut explicit = value.is_some();
+        if ui.checkbox(&mut explicit, label).changed() {
+            *value = explicit.then_some(initial);
+        }
+        if let Some(seconds) = value {
+            ui.add(egui::DragValue::new(seconds).range(min..=u32::MAX));
+        }
+    }
+
     fn optional_text(ui: &mut Ui, label: &str, value: &mut Option<String>, initial: &str) {
         let mut explicit = value.is_some();
         if ui.checkbox(&mut explicit, label).changed() {
@@ -414,8 +424,10 @@ impl Embrace {
             if !entry.protocol.supports_xhttp() && entry.transport.as_ref().is_some_and(|t| t.kind == TransportKind::Xhttp) {
                 entry.transport = None;
             }
-            if !entry.protocol.requires_tls() {
+            if !entry.protocol.supports_optional_tls() { entry.tls_wrap = false; }
+            if !entry.uses_tls() {
                 entry.server_name.clear();
+                entry.fingerprint = None;
             }
             if entry.protocol != Protocol::Direct {
                 ui.label(lang.text("Server", "服务器"));
@@ -445,10 +457,21 @@ impl Embrace {
                     ui.checkbox(&mut entry.vision, "Vision");
                     if entry.vision { ui.label(lang.text("Vision requires plain TCP and TLS 1.3 or REALITY.", "Vision 要求纯 TCP 与 TLS 1.3 或 REALITY。")); }
                 }
-                if entry.protocol.requires_tls() {
+                if entry.protocol.supports_optional_tls() {
+                    if ui.checkbox(&mut entry.tls_wrap, lang.text("TLS wrapping", "TLS 安全层")).changed() && !entry.tls_wrap {
+                        entry.server_name.clear();
+                        entry.fingerprint = None;
+                    }
+                }
+                if entry.uses_tls() {
                     ui.label(if entry.reality.is_some() { lang.text("REALITY server name (required)", "REALITY 服务端域名（必填）") } else { lang.text("TLS server name (optional)", "TLS 服务端名称（可选）") });
                     ui.text_edit_singleline(&mut entry.server_name);
                     if entry.reality.is_none() { ui.label(lang.text("Certificate verification is required.", "强制校验证书。")); }
+                    ui.label(lang.text("TLS fingerprint", "TLS 指纹"));
+                    egui::ComboBox::from_id_salt("fingerprint").selected_text(entry.fingerprint.map_or(lang.text("Inherit", "继承"), Fingerprint::name)).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut entry.fingerprint, None, lang.text("Inherit", "继承"));
+                        for fingerprint in Fingerprint::ALL { ui.selectable_value(&mut entry.fingerprint, Some(fingerprint), fingerprint.name()); }
+                    });
                 }
             }
             if entry.protocol.supports_transport() {
@@ -472,6 +495,12 @@ impl Embrace {
                     }
                     match transport.kind {
                         TransportKind::Tcp => {}
+                        TransportKind::Mkcp => { ui.label(lang.text("Core defaults; advanced packet options are not editable yet.", "使用 Core 默认值，暂不编辑高级包参数。")); }
+                        TransportKind::Quic => {
+                            ui.label(lang.text("Requires TLS 1.3; no REALITY.", "需要 TLS 1.3，不支持 REALITY。"));
+                            Self::optional_seconds(ui, lang.text("Keep-alive (seconds; 0 disables)", "保活（秒；0 关闭）"), &mut transport.quic_keep_alive_secs, 15, 0);
+                            Self::optional_seconds(ui, lang.text("Idle timeout (seconds)", "空闲超时（秒）"), &mut transport.quic_idle_timeout_secs, 30, 1);
+                        }
                         TransportKind::Ws | TransportKind::Httpupgrade | TransportKind::Xhttp => {
                             Self::optional_text(ui, lang.text("Path (default /)", "路径（默认 /）"), &mut transport.path, "/");
                             Self::optional_text(ui, lang.text("Host override", "覆盖 Host"), &mut transport.host, "");
