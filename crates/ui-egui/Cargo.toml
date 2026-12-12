@@ -9,7 +9,7 @@ embrace-model = { path = "../model" }
 embrace-storage = { path = "../storage" }
 dirs = "6"
 serde_json = "1"
-eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "system_fonts"] }
+eframe = { version = "0.38", default-features = false, features = ["glow", "clipboard", "default_fonts", "system_fonts"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 eframe = { version = "0.38", default-features = false, features = ["wayland", "x11"] }
