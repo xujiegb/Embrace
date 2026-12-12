@@ -1,0 +1,16 @@
+[workspace]
+members = ["crates/model", "crates/ui-egui", "crates/ui-web", "crates/storage"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "BSD-3-Clause"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = "symbols"
