@@ -27,6 +27,17 @@ pub struct Embrace {
     policy_message: Option<String>,
 }
 
+fn credential_input(ui: &mut Ui, value: &mut String, limit: usize) -> egui::Id {
+    let mut output = egui::TextEdit::singleline(value)
+        .password(true)
+        .char_limit(limit)
+        .show(ui);
+    // Password masking doesn't stop egui from recording plaintext undo snapshots.
+    output.state.clear_undoer();
+    output.state.store(ui.ctx(), output.response.id);
+    output.response.id
+}
+
 impl Embrace {
     pub fn new() -> Self {
         let mut app = Self::default();
@@ -514,14 +525,14 @@ impl Embrace {
                     if entry.ss_method.is_some_and(|method| method.key_bytes().is_some()) {
                         ui.label(lang.text("SS-2022: standard Base64 keys; AES allows colon-separated key chains.", "SS-2022：标准 Base64 密钥；AES 支持冒号分隔键链。"));
                     }
-                    ui.add(egui::TextEdit::singleline(input).password(true).char_limit(4096));
+                    credential_input(ui, input, 4096);
                     if entry.protocol == Protocol::Tuic {
                         ui.label(lang.text("Optional password (empty is valid)", "可选密码（允许为空）"));
-                        ui.add(egui::TextEdit::singleline(password).password(true).char_limit(4096));
+                        credential_input(ui, password, 4096);
                     }
                     if entry.reality.is_some() {
                         ui.label(lang.text("REALITY short ID (optional)", "REALITY 短 ID（可选）"));
-                        ui.add(egui::TextEdit::singleline(short_id).password(true).char_limit(16));
+                        credential_input(ui, short_id, 16);
                     }
                     ui.horizontal(|ui| {
                         if ui.button(lang.text("Keep for this session", "仅本次会话保存")).clicked() {
@@ -948,6 +959,28 @@ impl eframe::App for Embrace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn masked_credentials_leave_no_undo_history() {
+        let ctx = egui::Context::default();
+        let mut value = String::from("test-secret");
+        ctx.run_ui(Default::default(), |ui| {
+            let id = credential_input(ui, &mut value, 4096);
+            ui.memory_mut(|memory| memory.request_focus(id));
+        }).textures_delta.clear();
+        let input = egui::RawInput {
+            events: vec![egui::Event::Text("!".into())],
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            let id = credential_input(ui, &mut value, 4096);
+            let state = egui::TextEdit::load_state(ui.ctx(), id).expect("editor state");
+            let history = state.undoer();
+            assert!(!history.has_undo(&Default::default()));
+            assert!(!history.is_in_flux());
+        }).textures_delta.clear();
+        assert_eq!(value, "test-secret!");
+    }
 
     #[test]
     fn render_desktop_compact_and_tv_without_a_window_or_storage() {
