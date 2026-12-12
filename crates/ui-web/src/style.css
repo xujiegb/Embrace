@@ -16,3 +16,5 @@ button,summary{cursor:pointer}button:disabled{opacity:.55;cursor:not-allowed}
 #fragment{display:block;width:100%;margin:8px 0;font:13px/1.5 ui-monospace,monospace;resize:vertical}
 #feedback{margin:6px 0;display:block;overflow-wrap:anywhere}
 @media(max-width:680px){#Settings :is(input,select){grid-column:1;grid-row:auto;width:100%;margin-top:6px}#Settings article{grid-template-columns:minmax(0,1fr)}}
+
+textarea[id^=policy-]{display:block;width:100%;max-width:100%;resize:vertical;font:14px/1.5 monospace;margin:8px 0}

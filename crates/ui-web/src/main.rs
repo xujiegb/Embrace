@@ -3,6 +3,7 @@
 //! Host authentication and actual configuration writes are not implemented.
 
 use embrace_model::config::{FIELDS, Kind, Section};
+use embrace_model::policy::PolicyPage;
 use embrace_model::{Language, Page, Role, SAMPLE_NODES};
 use std::fmt::Write;
 use std::io::{self, Write as _};
@@ -52,6 +53,14 @@ fn render(role: Role, lang: Language) -> Result<String, std::fmt::Error> {
             "<section id='{page:?}'><h1>{}</h1>",
             escape(page.title(role, lang))
         )?;
+        if let Some(policy_page) = PolicyPage::for_page(page) {
+            write!(html, "<p>{}</p><label for='policy-{}'>{}</label><textarea id='policy-{}' rows='12' spellcheck='false'>{}</textarea><small>{}</small>",
+                lang.text("Native JSON example. Offline preview only.", "原生 JSON 示例，仅离线预览。"),
+                policy_page.key(), policy_page.key(), policy_page.key(), escape(policy_page.example()),
+                lang.text("Editing this example does not validate, save or apply the configuration.", "编辑示例不会校验、保存或应用配置。"))?;
+            write!(html, "</section>")?;
+            continue;
+        }
         match page {
             Page::Home => {
                 write!(html, "<div class='metrics'>")?;

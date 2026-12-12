@@ -2,6 +2,7 @@ use eframe::egui::{self, Align, Color32, Frame, RichText, Stroke, Ui};
 use embrace_model::config::{Draft, FIELDS, Kind, Section};
 use embrace_model::outbound::{Outbound, Protocol};
 use embrace_model::group::{Group, GroupKind};
+use embrace_model::policy::PolicyPage;
 use embrace_model::workspace::WorkspaceDraft;
 use embrace_storage::Store;
 use embrace_model::{CoreState, Language, Layout, Page, Preview, Role, SAMPLE_NODES, Theme};
@@ -19,6 +20,8 @@ pub struct Embrace {
     settings_section: Option<Section>,
     search: String,
     import: String,
+    policy_editor: Option<(PolicyPage, String)>,
+    policy_message: Option<String>,
 }
 
 impl Embrace {
@@ -44,6 +47,10 @@ impl Embrace {
 
     fn draft_actions(&mut self, ui: &mut Ui) {
         let lang = self.state.language;
+        if self.policy_editor.as_ref().is_some_and(|(page, text)| self.draft.policy_json(*page).ok().as_deref() != Some(text.as_str())) {
+            ui.label(lang.text("Keep or reset pending policy edits before saving the workspace.", "请先提交或重置策略编辑器中的修改，再保存工作区。"));
+            return;
+        }
         if self.node_editor.is_some() || self.group_editor.is_some() {
             ui.label(lang.text(
                 "Keep or cancel pending edits in Nodes before saving or copying the workspace.",
@@ -80,6 +87,8 @@ impl Embrace {
                 match store.load() {
                     Ok(draft) => {
                         self.draft = draft.unwrap_or_default();
+                        self.policy_editor = None;
+                        self.policy_message = None;
                         self.node_error = None;
                         self.group_error = None;
                         self.message = Some(
@@ -641,9 +650,73 @@ impl Embrace {
         self.draft_actions(ui);
     }
 
+    fn policy_page(&mut self, ui: &mut Ui, page: PolicyPage) {
+        let lang = self.state.language;
+        ui.label(RichText::new(lang.text(
+            "Native JSON draft editor. Only a small supported subset is accepted; no Core validation or network changes.",
+            "原生 JSON 草稿编辑器。仅接受已支持的部分字段，不执行 Core 校验或网络变更。",
+        )).weak());
+        ui.label(page.key());
+        if self.policy_editor.as_ref().is_none_or(|(current, _)| *current != page) {
+            if let Some((other, text)) = &self.policy_editor
+                && self.draft.policy_json(*other).ok().as_deref() != Some(text.as_str()) {
+                ui.label(format!("{}: {}", lang.text("Uncommitted editor", "未提交的编辑器"), other.key()));
+                if ui.button(lang.text("Discard previous editor and open this section", "放弃上个编辑器并打开此项")).clicked() {
+                    self.policy_editor = None;
+                }
+                return;
+            }
+            match self.draft.policy_json(page) {
+                Ok(json) => {
+                    self.policy_editor = Some((page, json));
+                }
+                Err(error) => {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                    return;
+                }
+            }
+        }
+        if let Some((_, text)) = &mut self.policy_editor {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(lang.text("Load example", "载入示例")).clicked() {
+                    *text = page.example().to_owned();
+                    self.policy_message = None;
+                }
+                if ui.button(lang.text("Reset editor to draft", "从草稿重置编辑器")).clicked() {
+                    match self.draft.policy_json(page) {
+                        Ok(json) => *text = json,
+                        Err(error) => self.policy_message = Some(error),
+                    }
+                }
+            });
+            if ui.add(egui::TextEdit::multiline(text).font(egui::TextStyle::Monospace)
+                .desired_rows(12).desired_width(f32::INFINITY).char_limit(262144)).changed() {
+                self.policy_message = None;
+            }
+            if ui.button(lang.text("Keep section in draft", "加入配置草稿")).clicked() {
+                match self.draft.replace_policy(page, text) {
+                    Ok(()) => {
+                        self.policy_message = Some(lang.text("Section accepted into draft.", "已加入草稿。").to_owned());
+                        self.policy_editor = None;
+                        self.changed();
+                    }
+                    Err(error) => self.policy_message = Some(error),
+                }
+            }
+        }
+        if let Some(message) = &self.policy_message {
+            ui.label(message);
+        }
+        self.draft_actions(ui);
+    }
+
     fn content(&mut self, ui: &mut Ui) {
         ui.heading(self.state.page.title(Role::Client, self.state.language));
         ui.add_space(8.0);
+        if let Some(page) = PolicyPage::for_page(self.state.page) {
+            self.policy_page(ui, page);
+            return;
+        }
         match self.state.page {
             Page::Home => self.home(ui),
             Page::Nodes => self.nodes(ui),
@@ -712,7 +785,7 @@ mod tests {
         let ctx = egui::Context::default();
         for (width, tv) in [(1000.0, false), (340.0, false), (1920.0, true)] {
             app.state.television = tv;
-            for page in [Page::Home, Page::Nodes, Page::Settings] {
+            for page in [Page::Home, Page::Nodes, Page::Dns, Page::Routing, Page::RuleSets, Page::Settings] {
                 app.state.navigate(page);
                 app.settings_section = (page == Page::Settings).then_some(Section::Statistics);
                 let input = egui::RawInput {

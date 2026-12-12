@@ -2,13 +2,14 @@
 use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use crate::{config::Draft, outbound::{Outbound, Outbounds}, group::{self, Group}};
+use crate::{config::Draft, outbound::{Outbound, Outbounds}, group::{self, Group}, policy::{Policy, PolicyPage}};
 
 #[derive(Default)]
 pub struct WorkspaceDraft {
     pub general: Draft,
     pub outbounds: Outbounds,
     groups: Vec<Group>,
+    policy: Policy,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -19,6 +20,8 @@ struct Stored {
     outbounds: Vec<Outbound>,
     #[serde(default)]
     groups: Vec<Group>,
+    #[serde(default)]
+    policy: Policy,
 }
 
 impl WorkspaceDraft {
@@ -29,6 +32,7 @@ impl WorkspaceDraft {
             fields: self.general.values(),
             outbounds: self.outbounds.entries().to_vec(),
             groups: self.groups.clone(),
+            policy: self.policy.clone(),
         }).map_err(|e| e.to_string())
     }
 
@@ -41,6 +45,7 @@ impl WorkspaceDraft {
             general: Draft::from_values(saved.fields)?,
             outbounds: Outbounds::from_entries(saved.outbounds)?,
             groups: saved.groups,
+            policy: saved.policy,
         };
         draft.native_json()?;
         Ok(draft)
@@ -83,7 +88,18 @@ impl WorkspaceDraft {
         Ok(())
     }
 
+    pub fn policy_json(&self, page: PolicyPage) -> Result<String, String> {
+        self.policy.section_json(page)
+    }
+
+    pub fn replace_policy(&mut self, page: PolicyPage, raw: &str) -> Result<(), String> {
+        self.policy.replace(page, raw, &self.outbounds, &self.groups)
+    }
+
     fn ensure_unreferenced(&self, tag: &str) -> Result<(), String> {
+        if self.policy.references_outbound(tag) {
+            return Err("Still referenced by routing configuration".into());
+        }
         if let Some(group) = self.groups.iter().find(|group| group.members.iter().any(|member| member == tag)) {
             return Err(format!("Still referenced by strategy group {}", group.tag));
         }
@@ -93,6 +109,7 @@ impl WorkspaceDraft {
     pub fn native_json(&self) -> Result<Value, String> {
         let mut value = self.general.json()?;
         group::validate(&self.outbounds, &self.groups)?;
+        self.policy.validate(&self.outbounds, &self.groups)?;
         let mut outbounds = self.outbounds.native_json()?;
         for group in &self.groups {
             outbounds.push(group.native_json()?);
@@ -100,6 +117,7 @@ impl WorkspaceDraft {
         if !outbounds.is_empty() {
             value["outbound"] = json!(outbounds);
         }
+        self.policy.append_native(&mut value)?;
         Ok(value)
     }
 }
@@ -139,6 +157,37 @@ mod tests {
         assert_eq!(draft.native_json()?["outbound"][3]["settings"]["members"], json!(["other", "outer"]));
         let restored = WorkspaceDraft::decode(&draft.encode()?)?;
         assert_eq!(draft.native_json()?, restored.native_json()?);
+        Ok(())
+    }
+
+    #[test]
+    fn policy_roundtrip_and_reference_integrity() -> Result<(), String> {
+        let mut draft = WorkspaceDraft::default();
+        draft.save_outbound(false, Outbound { tag: "direct".into(), ..Default::default() })?;
+        draft.replace_policy(PolicyPage::RuleSets, PolicyPage::RuleSets.example())?;
+        draft.replace_policy(PolicyPage::Dns, PolicyPage::Dns.example())?;
+        draft.replace_policy(PolicyPage::Routing, r#"{"rules":[{"when":{"ruleSet":["example"]},"action":{"type":"route","outbound":"direct"}}],"final":"direct"}"#)?;
+        let snapshot = draft.native_json()?;
+        assert!(draft.replace_policy(PolicyPage::RuleSets, "[]").is_err());
+        assert!(draft.remove_outbound("direct").is_err());
+        assert!(draft.replace_policy(PolicyPage::Dns, r#"{"resolvers":[{"tag":"a","type":"system"}]}"#).is_err());
+        assert!(draft.replace_policy(PolicyPage::Dns, r#"{"resolvers":[{"tag":"a","type":"system"},{"tag":"a","type":"system"}],"final":"a"}"#).is_err());
+        assert!(draft.replace_policy(PolicyPage::Routing, r#"{"final":"missing"}"#).is_err());
+        assert!(draft.replace_policy(PolicyPage::RuleSets, r#"[{"tag":"a","type":"inline","settings":{"rules":[{"ruleSet":["example"]}]}}]"#).is_err());
+        assert!(draft.replace_policy(PolicyPage::Routing, r#"{"rules":[{"when":{"domain":[]},"action":{"type":"reject"}}]}"#).is_err());
+        assert!(draft.replace_policy(PolicyPage::Routing, r#"{"rules":[{"when":null,"action":{"type":"reject"}}]}"#).is_err());
+        assert!(draft.replace_policy(PolicyPage::Routing, r#"{"rules":[{"action":{"type":"reject","unknown":true}}]}"#).is_err());
+        assert_eq!(draft.native_json()?, snapshot);
+        assert_eq!(WorkspaceDraft::decode(&draft.encode()?)?.native_json()?, snapshot);
+        Ok(())
+    }
+
+    #[test]
+    fn dns_and_route_preserve_order() -> Result<(), String> {
+        let mut draft = WorkspaceDraft::default();
+        draft.replace_policy(PolicyPage::Dns, r#"{"resolvers":[{"tag":"local","type":"system"},{"tag":"remote","type":"udp","server":{"address":"192.0.2.1"}}],"rules":[{"when":{"domain":["example.com"]},"action":{"type":"route","resolver":"remote"}},{"action":{"type":"route","resolver":"local"}}],"final":"local"}"#)?;
+        assert_eq!(draft.native_json()?["dns"]["rules"][0]["action"]["resolver"], "remote");
+        assert_eq!(draft.native_json()?["dns"]["rules"][1]["action"]["resolver"], "local");
         Ok(())
     }
 
