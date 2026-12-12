@@ -1,6 +1,7 @@
 use eframe::egui::{self, Align, Color32, Frame, RichText, Stroke, Ui};
 use embrace_model::config::{FIELDS, Kind, Section};
 use embrace_model::outbound::{Outbound, Protocol};
+use embrace_model::group::{Group, GroupKind};
 use embrace_model::workspace::WorkspaceDraft;
 use embrace_storage::Store;
 use embrace_model::{CoreState, Language, Layout, Page, Preview, Role, SAMPLE_NODES, Theme};
@@ -13,6 +14,8 @@ pub struct Embrace {
     message: Option<String>,
     node_editor: Option<(bool, Outbound)>,
     node_error: Option<String>,
+    group_editor: Option<(bool, Group)>,
+    group_error: Option<String>,
     settings_section: Option<Section>,
     search: String,
 }
@@ -230,6 +233,9 @@ impl Embrace {
     fn nodes(&mut self, ui: &mut Ui) {
         self.outbound_editor(ui);
         ui.separator();
+        self.group_editor(ui);
+        self.draft_actions(ui);
+        ui.separator();
         ui.label(RichText::new(self.t("Sample nodes · not real connections", "示例节点 · 非真实连接")).weak());
         ui.add_space(8.0);
         ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search / 搜索"));
@@ -281,7 +287,7 @@ impl Embrace {
             self.node_error = None;
         }
         if let Some(tag) = remove {
-            self.draft.outbounds.remove(&tag);
+            self.node_error = self.draft.remove_outbound(&tag).err();
         }
         if let Some((editing, entry)) = &mut self.node_editor {
             ui.label("Tag");
@@ -310,7 +316,7 @@ impl Embrace {
                 cancel = ui.button(lang.text("Cancel", "取消")).clicked();
             });
             if commit {
-                match self.draft.outbounds.save(*editing, entry.clone()) {
+                match self.draft.save_outbound(*editing, entry.clone()) {
                     Ok(()) => {
                         self.node_editor = None;
                         self.node_error = None;
@@ -325,7 +331,124 @@ impl Embrace {
         if let Some(error) = &self.node_error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
-        self.draft_actions(ui);
+    }
+
+    fn group_editor(&mut self, ui: &mut Ui) {
+        let lang = self.state.language;
+        ui.label(RichText::new(lang.text("Strategy groups", "策略组")).strong());
+        ui.label(RichText::new(lang.text("Member order is significant. Health checks are handled by Weneed.", "成员顺序影响策略，健康检查由 Weneed 执行。")).weak());
+        if self.group_editor.is_none() && ui.button(lang.text("Add group", "新增策略组")).clicked() {
+            self.group_editor = Some((false, Group::default()));
+            self.group_error = None;
+        }
+        let mut edit = None;
+        let mut remove = None;
+        for group in self.draft.groups() {
+            ui.push_id(("group", &group.tag), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(if group.name.is_empty() { &group.tag } else { &group.name });
+                    ui.label(RichText::new(group.kind.native_name()).weak());
+                    if self.group_editor.is_none() && ui.button(lang.text("Edit", "编辑")).clicked() {
+                        edit = Some(group.clone());
+                    }
+                    if self.group_editor.is_none() && ui.button(lang.text("Remove from draft", "从草稿移除")).clicked() {
+                        remove = Some(group.tag.clone());
+                    }
+                });
+                ui.label(group.members.join(" → "));
+            });
+        }
+        if let Some(group) = edit {
+            self.group_editor = Some((true, group));
+            self.group_error = None;
+        }
+        if let Some(tag) = remove {
+            self.group_error = self.draft.remove_group(&tag).err();
+        }
+        if let Some((editing, group)) = &mut self.group_editor {
+            ui.push_id("group-editor", |ui| {
+                ui.label("Tag");
+                ui.add_enabled(!*editing, egui::TextEdit::singleline(&mut group.tag));
+                ui.label(lang.text("Name", "名称"));
+                ui.text_edit_singleline(&mut group.name);
+                egui::ComboBox::from_id_salt("kind").selected_text(group.kind.native_name()).show_ui(ui, |ui| {
+                    for kind in GroupKind::ALL {
+                        ui.selectable_value(&mut group.kind, kind, kind.native_name());
+                    }
+                });
+                if group.kind != GroupKind::Selector {
+                    group.default_member = None;
+                }
+                ui.label(lang.text("Available members", "可用成员"));
+                let candidates = self.draft.outbounds.entries().iter().map(|node| &node.tag)
+                    .chain(self.draft.groups().iter().map(|other| &other.tag));
+                for tag in candidates {
+                    if tag == &group.tag {
+                        continue;
+                    }
+                    let mut included = group.members.contains(tag);
+                    if ui.checkbox(&mut included, tag.as_str()).changed() {
+                        if included {
+                            group.members.push(tag.clone());
+                        } else {
+                            group.members.retain(|member| member != tag);
+                            if group.default_member.as_ref() == Some(tag) {
+                                group.default_member = None;
+                            }
+                        }
+                    }
+                }
+                ui.label(lang.text("Member order", "成员顺序"));
+                let mut swap = None;
+                for (index, member) in group.members.iter().enumerate() {
+                    ui.push_id(index, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(member);
+                            if ui.add_enabled(index > 0, egui::Button::new("↑")).clicked() {
+                                swap = Some((index, index - 1));
+                            }
+                            if ui.add_enabled(index + 1 < group.members.len(), egui::Button::new("↓")).clicked() {
+                                swap = Some((index, index + 1));
+                            }
+                        });
+                    });
+                }
+                if let Some((a, b)) = swap {
+                    group.members.swap(a, b);
+                }
+                if group.kind == GroupKind::Selector {
+                    ui.label(lang.text("Default member", "默认成员"));
+                    egui::ComboBox::from_id_salt("default-member").selected_text(group.default_member.as_deref().unwrap_or("Auto"))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut group.default_member, None, lang.text("First member", "首个成员"));
+                            for member in &group.members {
+                                ui.selectable_value(&mut group.default_member, Some(member.clone()), member);
+                            }
+                        });
+                }
+            });
+            let mut commit = false;
+            let mut cancel = false;
+            ui.horizontal(|ui| {
+                commit = ui.button(lang.text("Keep in draft", "加入草稿")).clicked();
+                cancel = ui.button(lang.text("Cancel", "取消")).clicked();
+            });
+            if commit {
+                match self.draft.save_group(*editing, group.clone()) {
+                    Ok(()) => {
+                        self.group_editor = None;
+                        self.group_error = None;
+                    }
+                    Err(error) => self.group_error = Some(error),
+                }
+            } else if cancel {
+                self.group_editor = None;
+                self.group_error = None;
+            }
+        }
+        if let Some(error) = &self.group_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
     }
 
     fn settings(&mut self, ui: &mut Ui) {

@@ -3,6 +3,7 @@
 
 pub mod config;
 pub mod outbound;
+pub mod group;
 pub mod workspace;
 
 use std::collections::VecDeque;
