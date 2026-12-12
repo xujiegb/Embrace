@@ -1,6 +1,6 @@
 use eframe::egui::{self, Align, Color32, Frame, RichText, Stroke, Ui};
 use embrace_model::config::{Draft, FIELDS, Kind, Section};
-use embrace_model::outbound::{Outbound, Protocol, SsMethod, Transport, TransportKind};
+use embrace_model::outbound::{Outbound, Protocol, SsMethod, Transport, TransportKind, Reality, XhttpMode, XhttpVersion};
 use embrace_model::credentials::SessionCredentials;
 use embrace_model::group::{Group, GroupKind};
 use embrace_model::policy::PolicyPage;
@@ -17,7 +17,7 @@ pub struct Embrace {
     node_editor: Option<(bool, Outbound)>,
     node_error: Option<String>,
     credentials: SessionCredentials,
-    credential_editor: Option<(String, String, String)>,
+    credential_editor: Option<(String, String, String, String)>,
     group_editor: Option<(bool, Group)>,
     group_error: Option<String>,
     settings_section: Option<Section>,
@@ -361,7 +361,7 @@ impl Embrace {
             self.credential_editor = None;
         }
         if let Some(tag) = credential_tag {
-            self.credential_editor = Some((tag, String::new(), String::new()));
+            self.credential_editor = Some((tag, String::new(), String::new(), String::new()));
             self.node_error = None;
         }
         if let Some(entry) = edit {
@@ -398,6 +398,11 @@ impl Embrace {
             if !entry.protocol.supports_transport() {
                 entry.transport = None;
             }
+            if !entry.protocol.supports_reality() { entry.reality = None; }
+            if !entry.protocol.supports_vision() { entry.vision = false; }
+            if !entry.protocol.supports_xhttp() && entry.transport.as_ref().is_some_and(|t| t.kind == TransportKind::Xhttp) {
+                entry.transport = None;
+            }
             if !entry.protocol.requires_tls() {
                 entry.server_name.clear();
             }
@@ -414,10 +419,25 @@ impl Embrace {
                         }
                     });
                 }
+                if entry.protocol.supports_reality() {
+                    let mut reality = entry.reality.is_some();
+                    if ui.checkbox(&mut reality, "REALITY").changed() {
+                        entry.reality = reality.then(Reality::default);
+                    }
+                    if let Some(reality) = &mut entry.reality {
+                        ui.label(lang.text("Public key (base64url)", "公钥（base64url）"));
+                        ui.text_edit_singleline(&mut reality.public_key);
+                        ui.label(lang.text("Short ID is entered with session credentials.", "短 ID 与会话凭据一起输入。"));
+                    }
+                }
+                if entry.protocol.supports_vision() {
+                    ui.checkbox(&mut entry.vision, "Vision");
+                    if entry.vision { ui.label(lang.text("Vision requires plain TCP and TLS 1.3 or REALITY.", "Vision 要求纯 TCP 与 TLS 1.3 或 REALITY。")); }
+                }
                 if entry.protocol.requires_tls() {
-                    ui.label(lang.text("TLS server name (optional)", "TLS 服务端名称（可选）"));
+                    ui.label(if entry.reality.is_some() { lang.text("REALITY server name (required)", "REALITY 服务端域名（必填）") } else { lang.text("TLS server name (optional)", "TLS 服务端名称（可选）") });
                     ui.text_edit_singleline(&mut entry.server_name);
-                    ui.label(lang.text("Certificate verification is required.", "强制校验证书。"));
+                    if entry.reality.is_none() { ui.label(lang.text("Certificate verification is required.", "强制校验证书。")); }
                 }
             }
             if entry.protocol.supports_transport() {
@@ -431,7 +451,9 @@ impl Embrace {
                     let previous = transport.kind;
                     egui::ComboBox::from_id_salt("transport-kind").selected_text(transport.kind.name()).show_ui(ui, |ui| {
                         for kind in TransportKind::ALL {
-                            ui.selectable_value(&mut transport.kind, kind, kind.name());
+                            if kind != TransportKind::Xhttp || entry.protocol.supports_xhttp() {
+                                ui.selectable_value(&mut transport.kind, kind, kind.name());
+                            }
                         }
                     });
                     if previous != transport.kind {
@@ -439,9 +461,21 @@ impl Embrace {
                     }
                     match transport.kind {
                         TransportKind::Tcp => {}
-                        TransportKind::Ws | TransportKind::Httpupgrade => {
+                        TransportKind::Ws | TransportKind::Httpupgrade | TransportKind::Xhttp => {
                             Self::optional_text(ui, lang.text("Path (default /)", "路径（默认 /）"), &mut transport.path, "/");
                             Self::optional_text(ui, lang.text("Host override", "覆盖 Host"), &mut transport.host, "");
+                            if transport.kind == TransportKind::Xhttp {
+                                ui.label("XHTTP mode");
+                                egui::ComboBox::from_id_salt("xhttp-mode").selected_text(transport.xhttp_mode.map_or("Default (auto)", XhttpMode::name)).show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut transport.xhttp_mode, None, "Default (auto)");
+                                    for mode in XhttpMode::ALL { ui.selectable_value(&mut transport.xhttp_mode, Some(mode), mode.name()); }
+                                });
+                                ui.label("HTTP version");
+                                egui::ComboBox::from_id_salt("xhttp-version").selected_text(transport.xhttp_version.map_or("Default (auto)", XhttpVersion::name)).show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut transport.xhttp_version, None, "Default (auto)");
+                                    for version in XhttpVersion::ALL { ui.selectable_value(&mut transport.xhttp_version, Some(version), version.name()); }
+                                });
+                            }
                         }
                         TransportKind::Grpc => {
                             Self::optional_text(ui, lang.text("Service name (default GunService)", "服务名（默认 GunService）"), &mut transport.service_name, "GunService");
@@ -471,7 +505,7 @@ impl Embrace {
                 self.node_error = None;
             }
         }
-        if let Some((tag, input, password)) = &mut self.credential_editor {
+        if let Some((tag, input, password, short_id)) = &mut self.credential_editor {
             let mut close = false;
             if let Some(entry) = self.draft.outbounds.entries().iter().find(|entry| entry.tag == *tag) {
                 ui.push_id(("session-secret", tag.as_str()), |ui| {
@@ -485,10 +519,15 @@ impl Embrace {
                         ui.label(lang.text("Optional password (empty is valid)", "可选密码（允许为空）"));
                         ui.add(egui::TextEdit::singleline(password).password(true).char_limit(4096));
                     }
+                    if entry.reality.is_some() {
+                        ui.label(lang.text("REALITY short ID (optional)", "REALITY 短 ID（可选）"));
+                        ui.add(egui::TextEdit::singleline(short_id).password(true).char_limit(16));
+                    }
                     ui.horizontal(|ui| {
                         if ui.button(lang.text("Keep for this session", "仅本次会话保存")).clicked() {
                             let secondary = (entry.protocol == Protocol::Tuic).then(|| std::mem::take(password));
-                            match self.credentials.set_with_password(entry, std::mem::take(input), secondary) {
+                            let id = (entry.reality.is_some() && !short_id.is_empty()).then(|| std::mem::take(short_id));
+                            match self.credentials.set_with_options(entry, std::mem::take(input), secondary, id) {
                                 Ok(()) => { self.node_error = None; close = true; }
                                 Err(error) => self.node_error = Some(error.to_owned()),
                             }

@@ -8,6 +8,7 @@ struct BoundCredential {
     profile: Outbound,
     value: String,
     password: Option<String>,
+    short_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -72,7 +73,16 @@ impl SessionCredentials {
 
     /// TUIC additionally accepts an optional password; an empty password is valid.
     pub fn set_with_password(&mut self, profile: &Outbound, value: String, password: Option<String>) -> Result<(), &'static str> {
+        self.set_with_options(profile, value, password, None)
+    }
+
+    pub fn set_with_options(&mut self, profile: &Outbound, value: String, password: Option<String>, short_id: Option<String>) -> Result<(), &'static str> {
         profile.native_json()?;
+        if let Some(id) = &short_id {
+            if profile.reality.is_none() || id.len() > 16 || id.len() % 2 != 0 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err("REALITY short ID must be 0–16 hexadecimal digits of even length");
+            }
+        }
         if profile.protocol.credential_key().is_none() {
             return Err("This profile does not accept a session credential");
         }
@@ -96,7 +106,7 @@ impl SessionCredentials {
             && !valid_ss2022(method, &value) {
             return Err("Invalid SS-2022 Base64 key length, padding, or key chain");
         }
-        self.entries.insert(profile.tag.clone(), BoundCredential { profile: profile.clone(), value, password });
+        self.entries.insert(profile.tag.clone(), BoundCredential { profile: profile.clone(), value, password, short_id });
         Ok(())
     }
 
@@ -126,6 +136,9 @@ impl SessionCredentials {
                 entry["settings"][key] = json!(credential.value);
                 if let Some(password) = &credential.password {
                     entry["settings"]["password"] = json!(password);
+                }
+                if let Some(id) = &credential.short_id {
+                    entry["security"]["settings"]["shortId"] = json!(id);
                 }
             }
             entries.push(entry);
@@ -209,6 +222,28 @@ mod tests {
                 assert_eq!(session.materialize(&draft)?["outbound"][0]["settings"]["password"], primary);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn reality_short_id_is_session_only() -> Result<(), String> {
+        let mut node = profile(Protocol::Vless);
+        node.server_name = "example.org".into();
+        node.reality = Some(crate::outbound::Reality { public_key: format!("{}E", "A".repeat(42)) });
+        let mut draft = WorkspaceDraft::default();
+        draft.save_outbound(false, node.clone())?;
+        let mut session = SessionCredentials::default();
+        let uuid = "123e4567-e89b-42d3-a456-426614174000";
+        let id = "abcdef0123456789";
+        session.set_with_options(&node, uuid.into(), None, Some(id.into()))?;
+        for invalid in ["a", "zz", "1234567890abcdef00"] {
+            assert!(session.set_with_options(&node, uuid.into(), None, Some(invalid.into())).is_err());
+        }
+        assert_eq!(session.materialize(&draft)?["outbound"][0]["security"]["settings"]["shortId"], id);
+        assert!(!draft.encode()?.contains(id));
+        assert!(!draft.native_json()?.to_string().contains(id));
+        node.reality = None;
+        assert!(session.set_with_options(&node, uuid.into(), None, Some(id.into())).is_err());
         Ok(())
     }
 

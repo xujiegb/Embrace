@@ -26,6 +26,18 @@ impl Protocol {
         matches!(self, Self::Http | Self::Vless | Self::Trojan | Self::Anytls | Self::Vmess | Self::Hysteria2 | Self::Tuic)
     }
 
+    pub fn supports_reality(self) -> bool {
+        matches!(self, Self::Vless | Self::Vmess | Self::Trojan | Self::Anytls)
+    }
+
+    pub fn supports_vision(self) -> bool {
+        matches!(self, Self::Vless | Self::Trojan)
+    }
+
+    pub fn supports_xhttp(self) -> bool {
+        matches!(self, Self::Vless | Self::Vmess | Self::Trojan)
+    }
+
     pub fn supports_transport(self) -> bool {
         matches!(self, Self::Vless | Self::Vmess | Self::Trojan | Self::Shadowsocks)
     }
@@ -58,10 +70,10 @@ impl Protocol {
             Self::Direct => "Direct",
             Self::Socks => "SOCKS5",
             Self::Http => "HTTPS CONNECT",
-            Self::Vless => "VLESS / TLS",
-            Self::Trojan => "Trojan / TLS",
+            Self::Vless => "VLESS",
+            Self::Trojan => "Trojan",
             Self::Anytls => "AnyTLS",
-            Self::Vmess => "VMess / TLS",
+            Self::Vmess => "VMess",
             Self::Shadowsocks => "Shadowsocks AEAD",
             Self::Hysteria2 => "Hysteria 2",
             Self::Tuic => "TUIC v5",
@@ -120,10 +132,11 @@ pub enum TransportKind {
     Ws,
     Httpupgrade,
     Grpc,
+    Xhttp,
 }
 
 impl TransportKind {
-    pub const ALL: [Self; 4] = [Self::Tcp, Self::Ws, Self::Httpupgrade, Self::Grpc];
+    pub const ALL: [Self; 5] = [Self::Tcp, Self::Ws, Self::Httpupgrade, Self::Grpc, Self::Xhttp];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -131,6 +144,51 @@ impl TransportKind {
             Self::Ws => "ws",
             Self::Httpupgrade => "httpupgrade",
             Self::Grpc => "grpc",
+            Self::Xhttp => "xhttp",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum XhttpMode {
+    Auto,
+    PacketUp,
+    StreamUp,
+    StreamOne,
+}
+
+impl XhttpMode {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::PacketUp, Self::StreamUp, Self::StreamOne];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::PacketUp => "packet-up",
+            Self::StreamUp => "stream-up",
+            Self::StreamOne => "stream-one",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum XhttpVersion {
+    Auto,
+    H1,
+    H2,
+    H3,
+}
+
+impl XhttpVersion {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::H1, Self::H2, Self::H3];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::H1 => "h1",
+            Self::H2 => "h2",
+            Self::H3 => "h3",
         }
     }
 }
@@ -145,11 +203,24 @@ pub struct Transport {
     pub host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xhttp_mode: Option<XhttpMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xhttp_version: Option<XhttpVersion>,
 }
 
 impl Transport {
     pub fn native_json(&self) -> Result<Value, &'static str> {
         let mut value = json!({"type": self.kind.name()});
+        if self.kind != TransportKind::Xhttp && (self.xhttp_mode.is_some() || self.xhttp_version.is_some()) {
+            return Err("XHTTP settings are only valid for XHTTP");
+        }
+        if let Some(mode) = self.xhttp_mode {
+            value["settings"]["mode"] = json!(mode.name());
+        }
+        if let Some(version) = self.xhttp_version {
+            value["settings"]["httpVersion"] = json!(version.name());
+        }
         if self.kind == TransportKind::Tcp {
             if self.path.is_some() || self.host.is_some() || self.service_name.is_some() {
                 return Err("Plain TCP transport cannot have HTTP or gRPC fields");
@@ -196,6 +267,34 @@ impl Transport {
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+pub struct Reality {
+    pub public_key: String,
+}
+
+// Validate canonical, unpadded base64url for a 32-byte X25519 public key.
+// Actual cryptographic key validity and peer authentication belong to Core.
+fn valid_public_key(key: &str) -> bool {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    key.len() == 43
+        && key.bytes().all(|byte| ALPHABET.contains(&byte))
+        && key.as_bytes().last().and_then(|byte| ALPHABET.iter().position(|item| item == byte))
+            .is_some_and(|index| index % 4 == 0)
+        && !key.bytes().all(|byte| byte == b'A')
+}
+
+fn valid_reality_name(name: &str) -> bool {
+    // This editor accepts ASCII DNS names; IDNs can be entered as A-labels.
+    let name = name.strip_suffix('.').unwrap_or(name);
+    !name.is_empty() && name.len() <= 253 && name.parse::<std::net::IpAddr>().is_err()
+        && name.split('.').all(|label| !label.is_empty() && label.len() <= 63
+            && !label.starts_with('-') && !label.ends_with('-')
+            && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'))
+}
+
+fn is_false(value: &bool) -> bool { !*value }
+
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Outbound {
     pub tag: String,
     pub name: String,
@@ -208,6 +307,10 @@ pub struct Outbound {
     pub ss_method: Option<SsMethod>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport: Option<Transport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reality: Option<Reality>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub vision: bool,
 }
 
 impl Outbound {
@@ -224,6 +327,27 @@ impl Outbound {
         }
         if self.transport.is_some() && !self.protocol.supports_transport() {
             return Err("This protocol does not accept a transport object");
+        }
+        if let Some(reality) = &self.reality {
+            if !self.protocol.supports_reality() {
+                return Err("REALITY is not supported by this profile type");
+            }
+            if !valid_public_key(&reality.public_key) || !valid_reality_name(&self.server_name) {
+                return Err("REALITY requires a DNS server name and canonical 32-byte base64url public key");
+            }
+        }
+        if self.vision && (!self.protocol.supports_vision()
+            || self.transport.as_ref().is_some_and(|t| t.kind != TransportKind::Tcp)) {
+            return Err("Vision requires VLESS or Trojan with plain TCP and TLS/REALITY");
+        }
+        if let Some(transport) = &self.transport
+            && transport.kind == TransportKind::Xhttp {
+            if !self.protocol.supports_xhttp() {
+                return Err("XHTTP is not supported by this profile type");
+            }
+            if self.reality.is_some() && matches!(transport.xhttp_version, Some(XhttpVersion::H1 | XhttpVersion::H3)) {
+                return Err("REALITY XHTTP requires automatic HTTP version or HTTP/2");
+            }
         }
         let mut value = match self.protocol {
             Protocol::Direct => {
@@ -264,9 +388,18 @@ impl Outbound {
                         || self.server_name.contains(['/', '@', '?', '#', ':'])) {
                         return Err("Invalid TLS server name");
                     }
-                    entry["security"] = json!({"type": "tls"});
+                    entry["security"] = json!({"type": if self.reality.is_some() { "reality" } else { "tls" }});
                     if !self.server_name.is_empty() {
                         entry["security"]["settings"] = json!({"serverName": self.server_name});
+                    }
+                    if let Some(reality) = &self.reality {
+                        entry["security"]["settings"]["publicKey"] = json!(reality.public_key);
+                    } else if self.vision {
+                        entry["security"]["settings"]["minVersion"] = json!("1.3");
+                        entry["security"]["settings"]["maxVersion"] = json!("1.3");
+                    }
+                    if self.vision {
+                        entry["settings"]["flow"] = json!("vision");
                     }
                 } else if !self.server_name.is_empty() {
                     return Err("This profile does not use TLS");
@@ -341,6 +474,35 @@ mod tests {
         assert_eq!(nodes.native_json()?, vec![json!({"tag":"local","protocol":"direct","name":"Direct connection"})]);
         nodes.remove("local");
         assert!(nodes.entries().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn reality_vision_and_xhttp_cross_layer_rules() -> Result<(), &'static str> {
+        let mut node = Outbound { tag: "test".into(), protocol: Protocol::Vless, address: "example.com".into(),
+            port: "443".into(), server_name: "example.org".into(), vision: true, ..Default::default() };
+        assert_eq!(node.native_json()?["security"]["settings"]["minVersion"], "1.3");
+        node.reality = Some(Reality { public_key: format!("{}E", "A".repeat(42)) });
+        let value = node.native_json()?;
+        assert_eq!(value["settings"]["flow"], "vision");
+        assert_eq!(value["security"]["type"], "reality");
+        assert!(value["security"]["settings"].get("shortId").is_none());
+        node.transport = Some(Transport { kind: TransportKind::Xhttp, xhttp_mode: Some(XhttpMode::StreamOne), xhttp_version: Some(XhttpVersion::H2), ..Default::default() });
+        assert!(node.native_json().is_err());
+        node.vision = false;
+        assert_eq!(node.native_json()?["transport"]["settings"], json!({"mode":"stream-one","httpVersion":"h2"}));
+        for version in [XhttpVersion::H1, XhttpVersion::H3] {
+            if let Some(transport) = &mut node.transport { transport.xhttp_version = Some(version); }
+            assert!(node.native_json().is_err());
+        }
+        node.reality = None;
+        assert_eq!(node.native_json()?["transport"]["settings"]["httpVersion"], "h3");
+        node.transport = None;
+        node.reality = Some(Reality { public_key: "invalid".into() });
+        assert!(node.native_json().is_err());
+        node.reality = Some(Reality { public_key: format!("{}E", "A".repeat(42)) });
+        node.server_name = "127.0.0.1".into();
+        assert!(node.native_json().is_err());
         Ok(())
     }
 
