@@ -1,7 +1,7 @@
 //! A deliberately small, credential-free subset of Native JSON v1.0.
 //! No matching, DNS resolution or network activity is performed here.
 use std::collections::BTreeSet;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::Value;
 use crate::{Page, group::Group, outbound::Outbounds};
 
@@ -10,6 +10,7 @@ pub enum PolicyPage {
     Dns,
     Routing,
     RuleSets,
+    Bundle,
 }
 
 impl PolicyPage {
@@ -27,6 +28,14 @@ impl PolicyPage {
             Self::Dns => "dns",
             Self::Routing => "route",
             Self::RuleSets => "ruleSets",
+            Self::Bundle => "dns / route / ruleSets",
+        }
+    }
+
+    pub const fn max_bytes(self) -> usize {
+        match self {
+            Self::Bundle => 768 * 1024,
+            _ => 256 * 1024,
         }
     }
 
@@ -41,13 +50,27 @@ impl PolicyPage {
   "rules": [
     {"when": {"domainSuffix": ["example.com"]},
      "action": {"type": "reject"}}
-  ],
-  "final": "direct"
+  ]
 }"#,
             Self::RuleSets => r#"[
   {"tag": "example", "type": "inline",
    "settings": {"rules": [{"domainSuffix": ["example.com"]}]}}
 ]"#,
+            Self::Bundle => r#"{
+  "dns": {
+    "resolvers": [{"tag": "system", "type": "system"}],
+    "final": "system"
+  },
+  "route": {
+    "rules": [
+      {"when": {"ruleSet": ["example"]}, "action": {"type": "reject"}}
+    ]
+  },
+  "ruleSets": [
+    {"tag": "example", "type": "inline",
+     "settings": {"rules": [{"domainSuffix": ["example.com"]}]}}
+  ]
+}"#,
         }
     }
 }
@@ -86,6 +109,32 @@ where
     T: Deserialize<'de>,
 {
     T::deserialize(deserializer).map(Some)
+}
+
+// Keep Serde's duplicate-key checks and require named fields, not positional arrays.
+fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<T, D::Error> {
+    struct Object<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> de::Visitor<'de> for Object<T> {
+        type Value = T;
+
+        fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fmt.write_str("a JSON object with named fields")
+        }
+
+        fn visit_map<M: de::MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
+            T::deserialize(de::value::MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_map(Object(std::marker::PhantomData))
+}
+
+fn parse_object<T: de::DeserializeOwned>(raw: &str) -> Result<T, String> {
+    let mut deserializer = serde_json::Deserializer::from_str(raw);
+    let value = object(&mut deserializer).map_err(|e| e.to_string())?;
+    deserializer.end().map_err(|e| e.to_string())?;
+    Ok(value)
 }
 
 fn valid_text(value: &str) -> bool {
@@ -231,9 +280,9 @@ struct Route {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "object")]
     dns: Dns,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "object")]
     route: Route,
     #[serde(default, rename = "ruleSets")]
     rule_sets: Vec<RuleSet>,
@@ -245,19 +294,34 @@ impl Policy {
             PolicyPage::Dns => serde_json::to_string_pretty(&self.dns),
             PolicyPage::Routing => serde_json::to_string_pretty(&self.route),
             PolicyPage::RuleSets => serde_json::to_string_pretty(&self.rule_sets),
+            PolicyPage::Bundle => {
+                let mut fragment = Value::Object(serde_json::Map::new());
+                self.append_native(&mut fragment)?;
+                serde_json::to_string_pretty(&fragment)
+            }
         }.map_err(|e| e.to_string())
     }
 
     pub fn replace(&mut self, page: PolicyPage, raw: &str, outbounds: &Outbounds, groups: &[Group]) -> Result<(), String> {
-        if raw.len() > 256 * 1024 {
-            return Err("Policy section exceeds the 256 KiB editor limit".into());
+        if raw.len() > page.max_bytes() {
+            return Err(format!("Policy JSON exceeds the {} KiB editor limit", page.max_bytes() / 1024));
         }
-        let mut candidate = self.clone();
-        match page {
-            PolicyPage::Dns => candidate.dns = serde_json::from_str(raw).map_err(|e| e.to_string())?,
-            PolicyPage::Routing => candidate.route = serde_json::from_str(raw).map_err(|e| e.to_string())?,
-            PolicyPage::RuleSets => candidate.rule_sets = serde_json::from_str(raw).map_err(|e| e.to_string())?,
-        }
+        let candidate = match page {
+            // Parse all sections together so reference checks see only the final state.
+            PolicyPage::Bundle => parse_object(raw)?,
+            PolicyPage::Dns => Self {
+                dns: parse_object(raw)?,
+                ..self.clone()
+            },
+            PolicyPage::Routing => Self {
+                route: parse_object(raw)?,
+                ..self.clone()
+            },
+            PolicyPage::RuleSets => Self {
+                rule_sets: serde_json::from_str(raw).map_err(|e| e.to_string())?,
+                ..self.clone()
+            },
+        };
         candidate.validate(outbounds, groups)?;
         *self = candidate;
         Ok(())

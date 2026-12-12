@@ -87,4 +87,25 @@ mod tests {
         assert_eq!(saved.value(), raw);
         Ok(())
     }
+
+    #[test]
+    fn policy_bundle_survives_a_database_reopen() -> Result<(), Box<dyn std::error::Error>> {
+        use embrace_model::policy::PolicyPage;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("drafts.redb");
+        let store = Store::open(&path)?;
+        let mut draft = WorkspaceDraft::default();
+        draft.replace_policy(PolicyPage::Bundle, PolicyPage::Bundle.example())?;
+        store.save(&draft)?;
+        let saved = draft.policy_json(PolicyPage::Bundle)?;
+        assert!(draft.replace_policy(PolicyPage::Bundle, r#"{"route":{"final":"missing"}}"#).is_err());
+        assert_eq!(draft.policy_json(PolicyPage::Bundle)?, saved);
+        drop(store);
+        let reopened = Store::open(&path)?;
+        let restored = reopened.load()?.ok_or("Missing saved draft")?;
+        assert_eq!(restored.policy_json(PolicyPage::Bundle)?, saved);
+        Ok(())
+    }
+
 }
