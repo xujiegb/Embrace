@@ -1,7 +1,7 @@
 //! Outbound metadata drafts. Credentials are deliberately excluded from serialization.
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, num::NonZeroU64};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -345,6 +345,9 @@ fn is_false(value: &bool) -> bool { !*value }
 #[serde(deny_unknown_fields)]
 pub struct Outbound {
     pub tag: String,
+    /// Local provenance only. Not derived from link data or exported to Native JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_batch: Option<NonZeroU64>,
     pub name: String,
     pub protocol: Protocol,
     pub address: String,
@@ -516,11 +519,17 @@ impl Outbounds {
     }
 
     /// Tags are stable identities. Editing an existing entry cannot rename its tag.
-    pub fn save(&mut self, editing: bool, entry: Outbound) -> Result<(), &'static str> {
+    pub fn save(&mut self, editing: bool, mut entry: Outbound) -> Result<(), &'static str> {
         entry.native_json()?;
         match self.entries.iter().position(|item| item.tag == entry.tag) {
-            Some(index) if editing => self.entries[index] = entry,
-            None if !editing => self.entries.push(entry),
+            Some(index) if editing => {
+                entry.import_batch = self.entries[index].import_batch;
+                self.entries[index] = entry;
+            }
+            None if !editing => {
+                entry.import_batch = None;
+                self.entries.push(entry);
+            }
             Some(_) => return Err("Duplicate outbound tag"),
             None => return Err("Outbound no longer exists"),
         }

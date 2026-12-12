@@ -1,5 +1,5 @@
 //! Versioned persistence format for local, credential-free configuration drafts.
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, num::NonZeroU64};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use crate::{config::Draft, outbound::{Outbound, Outbounds}, group::{self, Group}, policy::{Policy, PolicyPage}, endpoint::Endpoint};
@@ -8,6 +8,8 @@ use crate::{config::Draft, outbound::{Outbound, Outbounds}, group::{self, Group}
 pub struct WorkspaceDraft {
     pub general: Draft,
     pub outbounds: Outbounds,
+    // Keep the high-water mark even when the last imported node is removed.
+    last_import_batch: Option<NonZeroU64>,
     groups: Vec<Group>,
     policy: Policy,
     endpoints: Vec<Endpoint>,
@@ -19,6 +21,8 @@ struct Stored {
     version: u32,
     fields: BTreeMap<String, String>,
     outbounds: Vec<Outbound>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_import_batch: Option<NonZeroU64>,
     #[serde(default)]
     groups: Vec<Group>,
     #[serde(default)]
@@ -34,6 +38,7 @@ impl WorkspaceDraft {
             version: 1,
             fields: self.general.values(),
             outbounds: self.outbounds.entries().to_vec(),
+            last_import_batch: self.last_import_batch,
             groups: self.groups.clone(),
             policy: self.policy.clone(),
             endpoints: self.endpoints.clone(),
@@ -48,6 +53,7 @@ impl WorkspaceDraft {
         let draft = Self {
             general: Draft::from_values(saved.fields)?,
             outbounds: Outbounds::from_entries(saved.outbounds)?,
+            last_import_batch: saved.last_import_batch,
             groups: saved.groups,
             policy: saved.policy,
             endpoints: saved.endpoints,
@@ -84,13 +90,23 @@ impl WorkspaceDraft {
         Ok(())
     }
 
+    pub(crate) fn next_import_batch(&self) -> Result<NonZeroU64, &'static str> {
+        self.last_import_batch.map_or(0, NonZeroU64::get)
+            .checked_add(1).and_then(NonZeroU64::new).ok_or("Import batch IDs exhausted")
+    }
+
     pub(crate) fn append_outbounds(&mut self, entries: Vec<Outbound>) -> Result<(), String> {
+        let batch = self.next_import_batch()?;
+        if entries.is_empty() || entries.iter().any(|entry| entry.import_batch != Some(batch)) {
+            return Err("Import batch changed; review the links again".into());
+        }
         let mut all = self.outbounds.entries().to_vec();
         all.extend(entries);
         let candidate = Outbounds::from_entries(all)?;
         group::validate(&candidate, &self.groups, &self.endpoints)?;
         self.policy.validate(&candidate, &self.groups, &self.endpoints)?;
         self.outbounds = candidate;
+        self.last_import_batch = Some(batch);
         Ok(())
     }
 
@@ -205,6 +221,9 @@ impl WorkspaceDraft {
 
     /// Metadata-only workspace export; never includes session credentials.
     pub fn native_json(&self) -> Result<Value, String> {
+        if self.outbounds.entries().iter().any(|entry| entry.import_batch > self.last_import_batch) {
+            return Err("Invalid import batch ID in draft".into());
+        }
         let mut value = self.general.json()?;
         group::validate(&self.outbounds, &self.groups, &self.endpoints)?;
         self.policy.validate(&self.outbounds, &self.groups, &self.endpoints)?;

@@ -79,18 +79,24 @@ mod tests {
         let mut session = SessionCredentials::default();
         session.set(&node, "fixture-session-password".into())?;
         draft.save_outbound(false, node)?;
+        let link = "hy2://fixture-import-password@example.org:443";
+        embrace_model::share::Batch::parse(link)?.commit(&mut draft, &mut session)?;
         store.save(&draft)?;
         {
             let read = store.db.begin_read()?;
             let table = read.open_table(DRAFTS)?;
             let raw = table.get_owned(KEY)?.ok_or("Missing saved draft")?;
             assert!(!raw.value().contains("fixture-session-password"));
+            assert!(!raw.value().contains("fixture-import-password") && !raw.value().contains("hy2://"));
         }
         drop(store);
         let reopened = Store::open(&path)?;
         let restored = reopened.load()?.ok_or("Missing saved draft")?;
         assert!(SessionCredentials::default().materialize(&restored).is_err());
         assert_eq!(restored.native_json()?, draft.native_json()?);
+        assert_eq!(restored.outbounds.entries()[0].import_batch, None);
+        assert_eq!(restored.outbounds.entries()[1].import_batch, std::num::NonZeroU64::new(1));
+        assert_eq!(embrace_model::share::Batch::parse(link)?.review(&restored)?.batch_id().get(), 2);
         Ok(())
     }
 

@@ -49,6 +49,7 @@ impl Embrace {
                 Import::Review { batch, pasted_at, show_addresses } => {
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(format!("{}: {}", lang.text("New nodes", "新增节点"), batch.rows().len()));
+                        ui.label(format!("{} #{}", lang.text("Batch", "导入批次"), batch.batch_id()));
                         ui.push_id(("share-addresses", *pasted_at), |ui| {
                             ui.checkbox(show_addresses, lang.text("Show server addresses", "显示服务器地址"));
                         });
@@ -96,7 +97,11 @@ impl Embrace {
         if dialog.should_close() { self.share_import = None; }
         else if dialog.inner && let Some(Import::Review { batch, .. }) = self.share_import.take() {
             match batch.commit(&mut self.draft, &mut self.credentials) {
-                Ok(count) => { self.changed(); self.message = Some(format!("{}: {count}", lang.text("Imported; not saved", "已导入，尚未保存"))); }
+                Ok(count) => {
+                    self.batch_filter = None;
+                    self.changed();
+                    self.message = Some(format!("{}: {count}", lang.text("Imported; not saved", "已导入，尚未保存")));
+                }
                 Err(error) => self.share_import = Some(Import::Rejected(error)),
             }
         }
@@ -118,6 +123,28 @@ mod tests {
     }
 
     #[test]
+    fn batch_filter_only_changes_the_visible_rows() -> Result<(), String> {
+        let ctx = Context::default();
+        ctx.global_style_mut(|style| style.animation_time = 0.0);
+        let mut app = Embrace::default();
+        app.state.navigate(Page::Nodes);
+        for host in ["one", "two"] {
+            Batch::parse(&format!("hy2://fixture@{host}.example:443"))?
+                .commit(&mut app.draft, &mut app.credentials)?;
+        }
+        let before = app.draft.encode()?;
+        click(&ctx, &mut app, "Batch #2");
+        let filtered = visible(&frame(&ctx, &mut app, vec![]));
+        assert!(filtered.contains("import-2") && !filtered.contains("import-1"));
+        click(&ctx, &mut app, "Show all outbounds");
+        let all = visible(&frame(&ctx, &mut app, vec![]));
+        assert!(all.contains("import-1") && all.contains("import-2"));
+        assert_eq!(app.draft.encode()?, before);
+        assert!(app.credentials.materialize(&app.draft).is_ok());
+        Ok(())
+    }
+
+    #[test]
     fn paste_preview_hides_private_fields_and_requires_a_new_confirmation() -> Result<(), String> {
         let ctx = Context::default();
         ctx.global_style_mut(|style| style.animation_time = 0.0);
@@ -131,7 +158,7 @@ mod tests {
         let second = "trojan://secret-two@[2001:db8::1]:443?security=tls";
         frame(&ctx, &mut app, vec![Event::Paste(first.into())]);
         let hidden = visible(&frame(&ctx, &mut app, vec![]));
-        assert!(hidden.contains("import-1 · Trojan"));
+        assert!(hidden.contains("import-1 · Trojan") && hidden.contains("Batch #1"));
         assert!(!hidden.contains("example.org"));
         click(&ctx, &mut app, "Show server addresses");
         let revealed = visible(&frame(&ctx, &mut app, vec![]));

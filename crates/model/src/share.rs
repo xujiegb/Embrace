@@ -1,6 +1,6 @@
 //! Strict, offline subset of common share links. Unknown options are rejected
 //! rather than silently changing the connection. Never log input or errors from parsers.
-use std::{collections::{BTreeMap, BTreeSet}, net::IpAddr};
+use std::{collections::{BTreeMap, BTreeSet}, net::IpAddr, num::NonZeroU64};
 use crate::{credentials::SessionCredentials, outbound::{Fingerprint, Outbound, Protocol, Reality, SsMethod, Transport, TransportKind, XhttpMode, XhttpVersion}, workspace::WorkspaceDraft};
 
 const MAX_BYTES: usize = 256 * 1024;
@@ -364,6 +364,7 @@ impl Batch {
 
     /// Resolve tags once against the entire workspace namespace, without changing it.
     pub fn review(self, draft: &WorkspaceDraft) -> Result<ReviewedBatch, String> {
+        let batch_id = draft.next_import_batch()?;
         let used: BTreeSet<&str> = draft.outbounds.entries().iter().map(|p| p.tag.as_str())
             .chain(draft.groups().iter().map(|g| g.tag.as_str()))
             .chain(draft.endpoints().iter().map(|e| e.tag.as_str())).collect();
@@ -377,10 +378,11 @@ impl Batch {
                 let tag = format!("import-{index}");
                 if !used.contains(tag.as_str()) { profile.tag = tag; break; }
             }
+            profile.import_batch = Some(batch_id);
             staged.set_with_options(&profile, primary, password, short_id)?;
             profiles.push(profile);
         }
-        Ok(ReviewedBatch { profiles, staged })
+        Ok(ReviewedBatch { batch_id, profiles, staged })
     }
 
     pub fn commit(self, draft: &mut WorkspaceDraft, credentials: &mut SessionCredentials) -> Result<usize, String> {
@@ -390,6 +392,7 @@ impl Batch {
 
 /// Immutable, single-use import plan. Never expose credentials or free-form link fields to the UI.
 pub struct ReviewedBatch {
+    batch_id: NonZeroU64,
     profiles: Vec<Outbound>,
     staged: SessionCredentials,
 }
@@ -403,6 +406,8 @@ pub struct PreviewRow<'a> {
 }
 
 impl ReviewedBatch {
+    pub fn batch_id(&self) -> NonZeroU64 { self.batch_id }
+
     pub fn rows(&self) -> impl ExactSizeIterator<Item = PreviewRow<'_>> {
         self.profiles.iter().map(|p| PreviewRow {
             tag: &p.tag,
@@ -510,7 +515,10 @@ mod tests {
         draft.save_endpoint(false, endpoint)?;
         let before = draft.encode()?;
         let links = "hy2://first@example.org:443#Name\ntrojan://second@[2001:db8::1]:8443?security=tls";
-        let review = Batch::parse(&encode(links))?.review(&draft)?;
+        let body = encode(links);
+        let review = Batch::parse(&body)?.review(&draft)?;
+        let batch = review.batch_id();
+        assert_eq!(batch.get(), 1);
         let rows: Vec<_> = review.rows().map(|r| (r.tag, r.protocol, r.address, r.port)).collect();
         assert_eq!(rows, [
             ("import-2", Protocol::Hysteria2, "example.org", "443"),
@@ -521,7 +529,44 @@ mod tests {
         assert_eq!(review.commit(&mut draft, &mut session)?, 2);
         let added = &draft.outbounds.entries()[1..];
         assert_eq!(added.iter().map(|p| p.tag.as_str()).collect::<Vec<_>>(), ["import-2", "import-5"]);
-        assert!(added.iter().all(|p| session.ready(p)));
+        assert!(added.iter().all(|p| session.ready(p) && p.import_batch == Some(batch)));
+        assert_eq!(draft.outbounds.entries()[0].import_batch, None);
+        draft.rename_tag("import-2", "renamed")?;
+        let mut edited = draft.outbounds.entries()[1].clone();
+        edited.import_batch = None;
+        edited.name = "edited".into();
+        draft.save_outbound(true, edited)?;
+        let saved = draft.encode()?;
+        for private in [&body[..], "hy2://", "trojan://", "first", "second"] {
+            assert!(!saved.contains(private));
+        }
+        let restored = WorkspaceDraft::decode(&saved)?;
+        assert_eq!(restored.outbounds.entries()[1].import_batch, Some(batch));
+        assert!(!restored.native_json()?.to_string().contains("import_batch"));
+        for invalid in ["0", "2", r#""https://example.org/""#] {
+            assert!(WorkspaceDraft::decode(&saved.replace(r#""import_batch":1"#, &format!(r#""import_batch":{invalid}"#))).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stale_batch_cannot_reuse_an_id_even_after_removing_all_members() -> Result<(), String> {
+        let mut draft = WorkspaceDraft::decode(r#"{"version":1,"fields":{},"outbounds":[]}"#)?;
+        let mut session = SessionCredentials::default();
+        let link = "hy2://fixture@example.org:443";
+        let stale = Batch::parse(link)?.review(&draft)?;
+        Batch::parse(link)?.commit(&mut draft, &mut session)?;
+        draft.remove_outbound("import-1")?;
+        session.remove("import-1");
+        let saved = draft.encode()?;
+        let mut restored = WorkspaceDraft::decode(&saved)?;
+        assert!(stale.commit(&mut restored, &mut session).is_err());
+        assert_eq!(restored.encode()?, saved);
+        assert_eq!(Batch::parse(link)?.review(&restored)?.batch_id().get(), 2);
+        let exhausted = WorkspaceDraft::decode(&saved.replace(
+            r#""last_import_batch":1"#, &format!(r#""last_import_batch":{}"#, u64::MAX),
+        ))?;
+        assert!(Batch::parse(link)?.review(&exhausted).is_err());
         Ok(())
     }
 
@@ -531,12 +576,18 @@ mod tests {
         let mut session = SessionCredentials::default();
         let link = "hy2://incoming@example.org:443";
         let review = Batch::parse(&format!("{link}\n{link}"))?.review(&draft)?;
-        Batch::parse("hy2://old@example.org:443\nhy2://keep@example.org:443")?.commit(&mut draft, &mut session)?;
-        draft.remove_outbound("import-1")?;
-        session.remove("import-1");
+        // A manual add collides with the second reviewed tag without advancing the batch ID.
+        let existing = Outbound {
+            tag: "import-2".into(), protocol: Protocol::Hysteria2,
+            address: "example.org".into(), port: "443".into(), ..Default::default()
+        };
+        session.set(&existing, "keep".into())?;
+        draft.save_outbound(false, existing)?;
         let before = session.materialize(&draft)?;
+        let saved = draft.encode()?;
         assert!(review.commit(&mut draft, &mut session).is_err());
         assert_eq!(session.materialize(&draft)?, before);
+        assert_eq!(draft.encode()?, saved);
         Ok(())
     }
 

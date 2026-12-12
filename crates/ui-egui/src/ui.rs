@@ -20,6 +20,7 @@ pub struct Embrace {
     restore: Option<backup::Restore>,
     rename: Option<rename::Rename>,
     share_import: Option<share_import::Import>,
+    batch_filter: Option<std::num::NonZeroU64>,
     store: Option<Store>,
     message: Option<String>,
     node_editor: Option<(bool, Outbound)>,
@@ -75,6 +76,7 @@ impl Embrace {
         self.rename = None;
         self.credentials.clear();
         self.share_import = None;
+        self.batch_filter = None;
         self.credential_editor = None;
         self.node_editor = None;
         self.endpoint_editor = None;
@@ -377,6 +379,7 @@ impl Embrace {
         ui.label(lang.text("Credentials are session-only, excluded from saved drafts and clipboard exports.", "凭据仅在本次会话有效，不写入草稿或剪贴板导出。"));
         if self.node_editor.is_none() && ui.button(lang.text("Add outbound", "新增出站")).clicked() {
             self.credential_editor = None;
+            self.batch_filter = None;
             self.node_editor = Some((false, Outbound::default()));
             self.node_error = None;
         }
@@ -384,11 +387,25 @@ impl Embrace {
         let mut remove = None;
         let mut credential_tag = None;
         let mut clear_tag = None;
-        for entry in self.draft.outbounds.entries() {
+        let rows = self.draft.outbounds.entries();
+        if let Some(id) = self.batch_filter
+            && (!rows.iter().any(|row| row.import_batch == Some(id))
+                || ui.button(lang.text("Show all outbounds", "显示全部出站")).clicked()) {
+            self.batch_filter = None;
+        }
+        let filter = self.batch_filter;
+        for entry in rows.iter().filter(|row| filter.is_none() || row.import_batch == filter) {
             ui.push_id(&entry.tag, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(if entry.name.is_empty() { &entry.tag } else { &entry.name });
                     ui.label(RichText::new(format!("{} · {}", entry.tag, entry.protocol.label())).weak());
+                    if let Some(id) = entry.import_batch {
+                        let selected = filter == Some(id);
+                        if ui.selectable_label(selected, format!("{} #{id}", lang.text("Batch", "导入批次")))
+                            .on_hover_text(lang.text("Toggle batch filter", "切换批次筛选")).clicked() {
+                            self.batch_filter = (!selected).then_some(id);
+                        }
+                    }
                     if entry.protocol.credential_key().is_some() {
                         ui.label(if self.credentials.ready(entry) { lang.text("Session credential set", "会话凭据已设置") } else { lang.text("Credential missing", "缺少凭据") });
                         if self.node_editor.is_none() && ui.button(lang.text("Set credential", "设置凭据")).clicked() {
