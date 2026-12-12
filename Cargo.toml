@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/model", "crates/ui-egui"]
+members = ["crates/model", "crates/ui-egui", "crates/ui-web"]
 resolver = "3"
 
 [workspace.package]

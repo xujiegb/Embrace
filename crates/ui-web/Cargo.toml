@@ -1,0 +1,11 @@
+[package]
+name = "embrace-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+embrace-model = { path = "../model" }
+
+[lints]
+workspace = true

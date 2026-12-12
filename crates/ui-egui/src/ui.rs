@@ -1,9 +1,13 @@
 use eframe::egui::{self, Align, Color32, Frame, RichText, Stroke, Ui};
+use embrace_model::config::{Draft, FIELDS, Kind, Section};
 use embrace_model::{CoreState, Language, Layout, Page, Preview, Role, SAMPLE_NODES, Theme};
 
 #[derive(Default)]
 pub struct Embrace {
     state: Preview,
+    draft: Draft,
+    settings_section: Option<Section>,
+    search: String,
 }
 
 impl Embrace {
@@ -14,6 +18,9 @@ impl Embrace {
     fn navigate(&mut self, ui: &mut Ui, page: Page) {
         let title = page.title(Role::Client, self.state.language);
         if ui.selectable_label(self.state.page == page, title).clicked() {
+            if self.state.page != page {
+                self.settings_section = None;
+            }
             self.state.navigate(page);
         }
     }
@@ -168,7 +175,11 @@ impl Embrace {
     fn nodes(&mut self, ui: &mut Ui) {
         ui.label(RichText::new(self.t("Sample nodes · not real connections", "示例节点 · 非真实连接")).weak());
         ui.add_space(8.0);
-        for node in SAMPLE_NODES {
+        ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search / 搜索"));
+        let query = self.search.trim().to_lowercase();
+        for node in SAMPLE_NODES.iter().filter(|node| {
+            node.name.to_lowercase().contains(&query) || node.protocol.to_lowercase().contains(&query)
+        }) {
             let selected = self.state.node().is_some_and(|n| n.tag == node.tag);
             Frame::new().fill(ui.visuals().faint_bg_color).corner_radius(8)
                 .inner_margin(10).show(ui, |ui| {
@@ -185,6 +196,10 @@ impl Embrace {
     }
 
     fn settings(&mut self, ui: &mut Ui) {
+        if let Some(section) = self.settings_section {
+            self.config_section(ui, section);
+            return;
+        }
         ui.label(RichText::new(self.t("Appearance", "外观")).strong());
         ui.add_space(4.0);
         Frame::new().fill(ui.visuals().faint_bg_color).corner_radius(10)
@@ -216,10 +231,83 @@ impl Embrace {
                 ui.checkbox(&mut self.state.update_available, update);
             });
         ui.add_space(16.0);
+        ui.label(RichText::new(self.t("Weneed configuration", "Weneed 配置")).strong());
+        Frame::new().fill(ui.visuals().faint_bg_color).corner_radius(10)
+            .inner_margin(12).show(ui, |ui| {
+                for section in Section::ALL {
+                    if ui.button(section.title(self.state.language)).clicked() {
+                        self.settings_section = Some(section);
+                    }
+                }
+            });
+        ui.add_space(16.0);
         ui.label(RichText::new(self.t("About", "关于")).strong());
         ui.label("Embrace 0.1.0 · BSD-3-Clause");
         ui.label("Weneed Core · Native JSON v1.0");
         ui.label(RichText::new(self.t("Preview settings are not persisted yet.", "预览设置尚未持久化。")).weak());
+    }
+
+    fn config_section(&mut self, ui: &mut Ui, section: Section) {
+        if ui.button(self.t("‹ Back", "‹ 返回")).clicked() {
+            self.settings_section = None;
+            return;
+        }
+        ui.heading(section.title(self.state.language));
+        ui.label(RichText::new(self.t("Configuration fragment only; not applied to Weneed.", "仅配置草稿片段，未应用至 Weneed。")).weak());
+        let lang = self.state.language;
+        for &field in FIELDS.iter().filter(|field| field.section == section) {
+            ui.push_id(field.path, |ui| {
+                Frame::new().fill(ui.visuals().faint_bg_color).corner_radius(8)
+                    .inner_margin(10).show(ui, |ui| {
+                        ui.label(field.label(lang));
+                        ui.label(RichText::new(field.path).small().weak());
+                        let mut explicit = self.draft.get(field).is_some();
+                        if ui.checkbox(&mut explicit, lang.text("Override default", "覆盖默认值")).changed() {
+                            self.draft.set(field, explicit.then(|| field.default.to_owned()));
+                        }
+                        if let Some(raw) = self.draft.get(field) {
+                            let mut value = raw.to_owned();
+                            match field.kind {
+                                Kind::Boolean => {
+                                    let mut enabled = value == "true";
+                                    if ui.checkbox(&mut enabled, lang.text("Enabled", "启用")).changed() {
+                                        value = enabled.to_string();
+                                    }
+                                }
+                                Kind::Choice(options) => {
+                                    egui::ComboBox::from_id_salt("value").selected_text(&value)
+                                        .show_ui(ui, |ui| {
+                                            for &option in options {
+                                                ui.selectable_value(&mut value, option.to_owned(), option);
+                                            }
+                                        });
+                                }
+                                Kind::Integer { .. } => {
+                                    ui.text_edit_singleline(&mut value);
+                                }
+                            }
+                            if self.draft.get(field) != Some(value.as_str()) {
+                                self.draft.set(field, Some(value));
+                            }
+                        } else {
+                            ui.label(RichText::new(format!("{}: {}", lang.text("Default", "默认"), field.default)).weak());
+                        }
+                    });
+            });
+        }
+        ui.separator();
+        ui.label(self.t("Native JSON fragment", "原生 JSON 片段"));
+        match self.draft.json() {
+            Ok(value) => {
+                let json = value.to_string();
+                if ui.button(self.t("Copy JSON", "复制 JSON")).clicked() {
+                    ui.ctx().copy_text(json.clone());
+                }
+                ui.monospace(json);
+            }
+            Err(error) => { ui.colored_label(ui.visuals().error_fg_color, error); }
+        }
+        ui.label(RichText::new(self.t("Core validation is still required.", "仍须由 Core 进行完整校验。")).weak());
     }
 
     fn content(&mut self, ui: &mut Ui) {

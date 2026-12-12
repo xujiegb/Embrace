@@ -1,6 +1,8 @@
 //! Renderer-independent UI state. This is a preview, not a network controller.
 #![forbid(unsafe_code)]
 
+pub mod config;
+
 use std::collections::VecDeque;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
