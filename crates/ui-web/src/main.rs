@@ -3,6 +3,7 @@
 //! Host authentication and actual configuration writes are not implemented.
 
 use embrace_model::config::{FIELDS, Kind, Section};
+use embrace_model::outbound::Protocol;
 use embrace_model::policy::PolicyPage;
 use embrace_model::{Language, Page, Role, SAMPLE_NODES};
 use std::fmt::Write;
@@ -73,7 +74,16 @@ fn render(role: Role, lang: Language) -> Result<String, std::fmt::Error> {
                 }
                 write!(html, "</div>")?;
             }
-            Page::Nodes if role == Role::Client => {
+            Page::Nodes => {
+                write!(html, "<p>{}</p><ul>", lang.text("Supported draft profile types in the native editor (Web remains offline):", "原生编辑器支持的草稿协议类型（Web 仍为离线预览）："))?;
+                for protocol in Protocol::ALL {
+                    write!(html, "<li>{}</li>", escape(protocol.label()))?;
+                }
+                write!(html, "</ul>")?;
+                if role != Role::Client {
+                    write!(html, "</section>")?;
+                    continue;
+                }
                 for node in SAMPLE_NODES {
                     write!(
                         html,

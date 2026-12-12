@@ -1,6 +1,6 @@
 use eframe::egui::{self, Align, Color32, Frame, RichText, Stroke, Ui};
 use embrace_model::config::{Draft, FIELDS, Kind, Section};
-use embrace_model::outbound::{Outbound, Protocol};
+use embrace_model::outbound::{Outbound, Protocol, SsMethod};
 use embrace_model::credentials::SessionCredentials;
 use embrace_model::group::{Group, GroupKind};
 use embrace_model::policy::PolicyPage;
@@ -17,7 +17,7 @@ pub struct Embrace {
     node_editor: Option<(bool, Outbound)>,
     node_error: Option<String>,
     credentials: SessionCredentials,
-    credential_editor: Option<(String, String)>,
+    credential_editor: Option<(String, String, String)>,
     group_editor: Option<(bool, Group)>,
     group_error: Option<String>,
     settings_section: Option<Section>,
@@ -312,7 +312,7 @@ impl Embrace {
     fn outbound_editor(&mut self, ui: &mut Ui) {
         let lang = self.state.language;
         ui.label(RichText::new(lang.text("Local outbound drafts", "本地出站草稿")).strong());
-        ui.label(RichText::new(lang.text("Basic TLS profiles and unauthenticated SOCKS5; not connected.", "基础 TLS 出站及无认证 SOCKS5，尚未接入 Core。")).weak());
+        ui.label(RichText::new(lang.text("Basic protocol profiles; not connected.", "基础协议出站草稿，尚未接入 Core。")).weak());
         ui.label(lang.text("Credentials are session-only, excluded from saved drafts and clipboard exports.", "凭据仅在本次会话有效，不写入草稿或剪贴板导出。"));
         if self.node_editor.is_none() && ui.button(lang.text("Add outbound", "新增出站")).clicked() {
             self.credential_editor = None;
@@ -351,7 +351,7 @@ impl Embrace {
             self.credential_editor = None;
         }
         if let Some(tag) = credential_tag {
-            self.credential_editor = Some((tag, String::new()));
+            self.credential_editor = Some((tag, String::new(), String::new()));
             self.node_error = None;
         }
         if let Some(entry) = edit {
@@ -382,6 +382,9 @@ impl Embrace {
                 entry.address.clear();
                 entry.port.clear();
             }
+            if entry.protocol != Protocol::Shadowsocks {
+                entry.ss_method = None;
+            }
             if !entry.protocol.requires_tls() {
                 entry.server_name.clear();
             }
@@ -390,6 +393,14 @@ impl Embrace {
                 ui.text_edit_singleline(&mut entry.address);
                 ui.label(lang.text("Port", "端口"));
                 ui.text_edit_singleline(&mut entry.port);
+                if entry.protocol == Protocol::Shadowsocks {
+                    ui.label(lang.text("AEAD method", "AEAD 加密算法"));
+                    egui::ComboBox::from_id_salt("ss-method").selected_text(entry.ss_method.map_or(lang.text("Choose method", "选择算法"), SsMethod::name)).show_ui(ui, |ui| {
+                        for method in SsMethod::ALL {
+                            ui.selectable_value(&mut entry.ss_method, Some(method), method.name());
+                        }
+                    });
+                }
                 if entry.protocol.requires_tls() {
                     ui.label(lang.text("TLS server name (optional)", "TLS 服务端名称（可选）"));
                     ui.text_edit_singleline(&mut entry.server_name);
@@ -417,16 +428,21 @@ impl Embrace {
                 self.node_error = None;
             }
         }
-        if let Some((tag, input)) = &mut self.credential_editor {
+        if let Some((tag, input, password)) = &mut self.credential_editor {
             let mut close = false;
             if let Some(entry) = self.draft.outbounds.entries().iter().find(|entry| entry.tag == *tag) {
                 ui.push_id(("session-secret", tag.as_str()), |ui| {
                     ui.label(format!("{}: {}", lang.text("Session credential", "会话凭据"), tag));
-                    ui.label(if entry.protocol == Protocol::Vless { "UUID" } else { lang.text("Password", "密码") });
+                    ui.label(if entry.protocol.credential_key() == Some("uuid") { "UUID" } else { lang.text("Password", "密码") });
                     ui.add(egui::TextEdit::singleline(input).password(true).char_limit(4096));
+                    if entry.protocol == Protocol::Tuic {
+                        ui.label(lang.text("Optional password (empty is valid)", "可选密码（允许为空）"));
+                        ui.add(egui::TextEdit::singleline(password).password(true).char_limit(4096));
+                    }
                     ui.horizontal(|ui| {
                         if ui.button(lang.text("Keep for this session", "仅本次会话保存")).clicked() {
-                            match self.credentials.set(entry, std::mem::take(input)) {
+                            let secondary = (entry.protocol == Protocol::Tuic).then(|| std::mem::take(password));
+                            match self.credentials.set_with_password(entry, std::mem::take(input), secondary) {
                                 Ok(()) => { self.node_error = None; close = true; }
                                 Err(error) => self.node_error = Some(error.to_owned()),
                             }

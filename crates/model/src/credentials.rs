@@ -7,6 +7,7 @@ use crate::{outbound::{Outbound, Protocol}, workspace::WorkspaceDraft};
 struct BoundCredential {
     profile: Outbound,
     value: String,
+    password: Option<String>,
 }
 
 #[derive(Default)]
@@ -37,18 +38,32 @@ impl SessionCredentials {
     /// Bind credentials to exact metadata, not just an editable tag.
     /// A failed replacement does not alter the previous credential.
     pub fn set(&mut self, profile: &Outbound, value: String) -> Result<(), &'static str> {
+        self.set_with_password(profile, value, None)
+    }
+
+    /// TUIC additionally accepts an optional password; an empty password is valid.
+    pub fn set_with_password(&mut self, profile: &Outbound, value: String, password: Option<String>) -> Result<(), &'static str> {
         profile.native_json()?;
         if profile.protocol.credential_key().is_none() {
             return Err("This profile does not accept a session credential");
         }
-        if profile.protocol == Protocol::Vless {
+        if profile.protocol != Protocol::Tuic && password.is_some() {
+            return Err("Secondary password is only supported for TUIC");
+        }
+        if password.as_ref().is_some_and(|value| value.len() > 4096) {
+            return Err("Password exceeds 4096 UTF-8 bytes");
+        }
+        if profile.protocol.credential_key() == Some("uuid") {
             if !valid_uuid(&value) {
                 return Err("Enter a standard nonzero, non-max UUID");
             }
-        } else if value.is_empty() || value.len() > 4096 || value.chars().any(char::is_control) {
+        } else if value.is_empty() || value.len() > 4096 || value.bytes().all(|byte| byte.is_ascii_whitespace()) || value.chars().any(char::is_control) {
             return Err("Enter a nonempty password of at most 4096 UTF-8 bytes without controls");
         }
-        self.entries.insert(profile.tag.clone(), BoundCredential { profile: profile.clone(), value });
+        if profile.protocol == Protocol::Hysteria2 && !value.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
+            return Err("Hysteria 2 password must contain visible ASCII without spaces");
+        }
+        self.entries.insert(profile.tag.clone(), BoundCredential { profile: profile.clone(), value, password });
         Ok(())
     }
 
@@ -76,6 +91,9 @@ impl SessionCredentials {
                     .filter(|credential| credential.profile == *profile)
                     .ok_or_else(|| format!("Session credential missing for {}", profile.tag))?;
                 entry["settings"][key] = json!(credential.value);
+                if let Some(password) = &credential.password {
+                    entry["settings"]["password"] = json!(password);
+                }
             }
             entries.push(entry);
         }
@@ -118,6 +136,46 @@ mod tests {
         assert!(session.materialize(&draft).is_err());
         session.clear();
         assert!(session.materialize(&draft).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn new_protocol_credentials_are_validated_and_not_persisted() -> Result<(), String> {
+        let uuid = "123e4567-e89b-42d3-a456-426614174000";
+        for protocol in [Protocol::Vmess, Protocol::Tuic, Protocol::Hysteria2, Protocol::Shadowsocks] {
+            let mut node = profile(protocol);
+            if protocol == Protocol::Shadowsocks {
+                node.ss_method = Some(crate::outbound::SsMethod::Aes256Gcm);
+            }
+            let mut draft = WorkspaceDraft::default();
+            draft.save_outbound(false, node.clone())?;
+            let mut session = SessionCredentials::default();
+            let primary = if protocol.credential_key() == Some("uuid") { uuid } else { "fixture:password" };
+            let secondary = (protocol == Protocol::Tuic).then(|| " fixture secondary ".to_owned());
+            session.set_with_password(&node, primary.into(), secondary)?;
+            assert!(session.ready(&node));
+            let materialized = session.materialize(&draft)?;
+            let key = protocol.credential_key().ok_or("Missing credential key")?;
+            assert_eq!(materialized["outbound"][0]["settings"][key], primary);
+            assert!(!draft.encode()?.contains(primary));
+            assert!(!draft.native_json()?.to_string().contains(primary));
+            if protocol == Protocol::Tuic {
+                assert_eq!(materialized["outbound"][0]["settings"]["password"], " fixture secondary ");
+                assert!(!draft.encode()?.contains("fixture secondary"));
+                session.set_with_password(&node, uuid.into(), Some(String::new()))?;
+                assert_eq!(session.materialize(&draft)?["outbound"][0]["settings"]["password"], "");
+                session.set(&node, uuid.into())?;
+                assert!(session.materialize(&draft)?["outbound"][0]["settings"].get("password").is_none());
+            } else {
+                assert!(session.set_with_password(&node, primary.into(), Some("unexpected".into())).is_err());
+            }
+            if protocol == Protocol::Hysteria2 {
+                for invalid in ["a b", "中文", " a", "a\n"] {
+                    assert!(session.set(&node, invalid.into()).is_err());
+                }
+                assert_eq!(session.materialize(&draft)?["outbound"][0]["settings"]["password"], primary);
+            }
+        }
         Ok(())
     }
 

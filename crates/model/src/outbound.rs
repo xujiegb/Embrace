@@ -13,19 +13,23 @@ pub enum Protocol {
     Vless,
     Trojan,
     Anytls,
+    Vmess,
+    Shadowsocks,
+    Hysteria2,
+    Tuic,
 }
 
 impl Protocol {
-    pub const ALL: [Self; 6] = [Self::Direct, Self::Socks, Self::Http, Self::Vless, Self::Trojan, Self::Anytls];
+    pub const ALL: [Self; 10] = [Self::Direct, Self::Socks, Self::Http, Self::Vless, Self::Trojan, Self::Anytls, Self::Vmess, Self::Shadowsocks, Self::Hysteria2, Self::Tuic];
 
     pub fn requires_tls(self) -> bool {
-        matches!(self, Self::Http | Self::Vless | Self::Trojan | Self::Anytls)
+        matches!(self, Self::Http | Self::Vless | Self::Trojan | Self::Anytls | Self::Vmess | Self::Hysteria2 | Self::Tuic)
     }
 
     pub fn credential_key(self) -> Option<&'static str> {
         match self {
-            Self::Vless => Some("uuid"),
-            Self::Trojan | Self::Anytls => Some("password"),
+            Self::Vless | Self::Vmess | Self::Tuic => Some("uuid"),
+            Self::Trojan | Self::Anytls | Self::Shadowsocks | Self::Hysteria2 => Some("password"),
             _ => None,
         }
     }
@@ -38,6 +42,10 @@ impl Protocol {
             Self::Vless => "vless",
             Self::Trojan => "trojan",
             Self::Anytls => "anytls",
+            Self::Vmess => "vmess",
+            Self::Shadowsocks => "shadowsocks",
+            Self::Hysteria2 => "hysteria2",
+            Self::Tuic => "tuic",
         }
     }
 
@@ -49,6 +57,36 @@ impl Protocol {
             Self::Vless => "VLESS / TLS",
             Self::Trojan => "Trojan / TLS",
             Self::Anytls => "AnyTLS",
+            Self::Vmess => "VMess / TLS",
+            Self::Shadowsocks => "Shadowsocks AEAD",
+            Self::Hysteria2 => "Hysteria 2",
+            Self::Tuic => "TUIC v5",
+        }
+    }
+}
+
+/// Only traditional authenticated ciphers are exposed by this initial editor.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SsMethod {
+    #[serde(rename = "aes-128-gcm")]
+    Aes128Gcm,
+    #[serde(rename = "aes-256-gcm")]
+    Aes256Gcm,
+    #[serde(rename = "chacha20-ietf-poly1305")]
+    Chacha20,
+    #[serde(rename = "xchacha20-ietf-poly1305")]
+    Xchacha20,
+}
+
+impl SsMethod {
+    pub const ALL: [Self; 4] = [Self::Aes128Gcm, Self::Aes256Gcm, Self::Chacha20, Self::Xchacha20];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Aes128Gcm => "aes-128-gcm",
+            Self::Aes256Gcm => "aes-256-gcm",
+            Self::Chacha20 => "chacha20-ietf-poly1305",
+            Self::Xchacha20 => "xchacha20-ietf-poly1305",
         }
     }
 }
@@ -63,6 +101,8 @@ pub struct Outbound {
     pub port: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub server_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ss_method: Option<SsMethod>,
 }
 
 impl Outbound {
@@ -73,6 +113,9 @@ impl Outbound {
         }
         if self.name.chars().any(char::is_control) {
             return Err("Name contains control characters");
+        }
+        if self.protocol != Protocol::Shadowsocks && self.ss_method.is_some() {
+            return Err("Shadowsocks method is not applicable to this protocol");
         }
         let mut value = match self.protocol {
             Protocol::Direct => {
@@ -100,6 +143,13 @@ impl Outbound {
                 }
                 if protocol == Protocol::Http {
                     entry["settings"] = json!({"httpVersion": "h1"});
+                }
+                if protocol == Protocol::Shadowsocks {
+                    let method = self.ss_method.ok_or("Select a Shadowsocks AEAD method")?;
+                    entry["settings"] = json!({"method": method.name()});
+                }
+                if protocol == Protocol::Vmess {
+                    entry["settings"] = json!({"cipher": "auto"});
                 }
                 if protocol.requires_tls() {
                     if !self.server_name.is_empty() && (self.server_name.chars().any(|c| c.is_control() || c.is_whitespace())
@@ -180,6 +230,33 @@ mod tests {
         assert_eq!(nodes.native_json()?, vec![json!({"tag":"local","protocol":"direct","name":"Direct connection"})]);
         nodes.remove("local");
         assert!(nodes.entries().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn new_protocols_emit_native_metadata() -> Result<(), &'static str> {
+        for protocol in [Protocol::Vmess, Protocol::Hysteria2, Protocol::Tuic, Protocol::Shadowsocks] {
+            let mut node = Outbound { tag: "test".into(), protocol, address: "example.com".into(), port: "443".into(), ..Default::default() };
+            if protocol == Protocol::Shadowsocks {
+                assert!(node.native_json().is_err());
+                for method in SsMethod::ALL {
+                    node.ss_method = Some(method);
+                    let value = node.native_json()?;
+                    assert_eq!(value["settings"]["method"], method.name());
+                    assert!(value.get("security").is_none());
+                }
+            } else {
+                let value = node.native_json()?;
+                assert_eq!(value["protocol"], protocol.native_name());
+                assert_eq!(value["security"]["type"], "tls");
+                assert!(value.get("transport").is_none());
+                assert!(value["settings"].get("uuid").is_none());
+                assert!(value["settings"].get("password").is_none());
+                if protocol == Protocol::Vmess { assert_eq!(value["settings"]["cipher"], "auto"); }
+                node.ss_method = Some(SsMethod::Aes128Gcm);
+                assert!(node.native_json().is_err());
+            }
+        }
         Ok(())
     }
 
