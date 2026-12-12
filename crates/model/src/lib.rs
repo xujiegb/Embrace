@@ -8,6 +8,7 @@ pub mod credentials;
 pub mod group;
 pub mod policy;
 pub mod workspace;
+pub mod share;
 
 use std::collections::VecDeque;
 

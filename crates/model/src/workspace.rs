@@ -84,6 +84,16 @@ impl WorkspaceDraft {
         Ok(())
     }
 
+    pub(crate) fn append_outbounds(&mut self, entries: Vec<Outbound>) -> Result<(), String> {
+        let mut all = self.outbounds.entries().to_vec();
+        all.extend(entries);
+        let candidate = Outbounds::from_entries(all)?;
+        group::validate(&candidate, &self.groups, &self.endpoints)?;
+        self.policy.validate(&candidate, &self.groups, &self.endpoints)?;
+        self.outbounds = candidate;
+        Ok(())
+    }
+
     pub fn remove_outbound(&mut self, tag: &str) -> Result<(), String> {
         self.ensure_unreferenced(tag)?;
         self.outbounds.remove(tag);

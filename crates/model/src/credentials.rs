@@ -117,6 +117,10 @@ impl SessionCredentials {
         Ok(())
     }
 
+    pub(crate) fn merge_imported(&mut self, staged: Self) {
+        self.entries.extend(staged.entries);
+    }
+
     pub fn ready(&self, profile: &Outbound) -> bool {
         self.entries.get(&profile.tag).is_some_and(|entry| entry.profile == *profile)
     }

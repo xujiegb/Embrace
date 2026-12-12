@@ -10,12 +10,14 @@ use embrace_storage::Store;
 use embrace_model::{CoreState, Language, Layout, Page, Preview, Role, SAMPLE_NODES, Theme};
 
 mod backup;
+mod share_import;
 
 #[derive(Default)]
 pub struct Embrace {
     state: Preview,
     draft: WorkspaceDraft,
     restore: Option<backup::Restore>,
+    share_import: Option<share_import::Import>,
     store: Option<Store>,
     message: Option<String>,
     node_editor: Option<(bool, Outbound)>,
@@ -69,6 +71,7 @@ impl Embrace {
     fn replace_draft(&mut self, draft: WorkspaceDraft) {
         self.draft = draft;
         self.credentials.clear();
+        self.share_import = None;
         self.credential_editor = None;
         self.node_editor = None;
         self.endpoint_editor = None;
@@ -312,6 +315,8 @@ impl Embrace {
     }
 
     fn nodes(&mut self, ui: &mut Ui) {
+        self.share_actions(ui);
+        ui.separator();
         self.outbound_editor(ui);
         ui.separator();
         self.endpoint_editor(ui);
@@ -1194,6 +1199,7 @@ impl Embrace {
 impl Embrace {
     fn render(&mut self, ui: &mut Ui) {
         self.restore_dialog(ui.ctx());
+        self.share_dialog(ui.ctx());
         let layout = Layout::for_width(ui.available_width(), self.state.television);
         let compact = layout == Layout::Compact;
         let tv = layout == Layout::Television;
