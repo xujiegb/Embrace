@@ -26,6 +26,10 @@ impl Protocol {
         matches!(self, Self::Http | Self::Vless | Self::Trojan | Self::Anytls | Self::Vmess | Self::Hysteria2 | Self::Tuic)
     }
 
+    pub fn supports_transport(self) -> bool {
+        matches!(self, Self::Vless | Self::Vmess | Self::Trojan | Self::Shadowsocks)
+    }
+
     pub fn credential_key(self) -> Option<&'static str> {
         match self {
             Self::Vless | Self::Vmess | Self::Tuic => Some("uuid"),
@@ -65,7 +69,7 @@ impl Protocol {
     }
 }
 
-/// Only traditional authenticated ciphers are exposed by this initial editor.
+/// Authenticated Shadowsocks methods; plaintext is not offered.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SsMethod {
     #[serde(rename = "aes-128-gcm")]
@@ -76,10 +80,24 @@ pub enum SsMethod {
     Chacha20,
     #[serde(rename = "xchacha20-ietf-poly1305")]
     Xchacha20,
+    #[serde(rename = "2022-blake3-aes-128-gcm")]
+    Blake3Aes128,
+    #[serde(rename = "2022-blake3-aes-256-gcm")]
+    Blake3Aes256,
+    #[serde(rename = "2022-blake3-chacha20-poly1305")]
+    Blake3Chacha20,
 }
 
 impl SsMethod {
-    pub const ALL: [Self; 4] = [Self::Aes128Gcm, Self::Aes256Gcm, Self::Chacha20, Self::Xchacha20];
+    pub const ALL: [Self; 7] = [Self::Aes128Gcm, Self::Aes256Gcm, Self::Chacha20, Self::Xchacha20, Self::Blake3Aes128, Self::Blake3Aes256, Self::Blake3Chacha20];
+
+    pub fn key_bytes(self) -> Option<usize> {
+        match self {
+            Self::Blake3Aes128 => Some(16),
+            Self::Blake3Aes256 | Self::Blake3Chacha20 => Some(32),
+            _ => None,
+        }
+    }
 
     pub fn name(self) -> &'static str {
         match self {
@@ -87,7 +105,92 @@ impl SsMethod {
             Self::Aes256Gcm => "aes-256-gcm",
             Self::Chacha20 => "chacha20-ietf-poly1305",
             Self::Xchacha20 => "xchacha20-ietf-poly1305",
+            Self::Blake3Aes128 => "2022-blake3-aes-128-gcm",
+            Self::Blake3Aes256 => "2022-blake3-aes-256-gcm",
+            Self::Blake3Chacha20 => "2022-blake3-chacha20-poly1305",
         }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TransportKind {
+    #[default]
+    Tcp,
+    Ws,
+    Httpupgrade,
+    Grpc,
+}
+
+impl TransportKind {
+    pub const ALL: [Self; 4] = [Self::Tcp, Self::Ws, Self::Httpupgrade, Self::Grpc];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Ws => "ws",
+            Self::Httpupgrade => "httpupgrade",
+            Self::Grpc => "grpc",
+        }
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Transport {
+    pub kind: TransportKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_name: Option<String>,
+}
+
+impl Transport {
+    pub fn native_json(&self) -> Result<Value, &'static str> {
+        let mut value = json!({"type": self.kind.name()});
+        if self.kind == TransportKind::Tcp {
+            if self.path.is_some() || self.host.is_some() || self.service_name.is_some() {
+                return Err("Plain TCP transport cannot have HTTP or gRPC fields");
+            }
+            return Ok(value);
+        }
+        if let Some(host) = &self.host {
+            if host.is_empty() || host.len() > 512 || host.chars().any(|c| c.is_control() || c.is_whitespace())
+                || host.contains(['/', '@', '?', '#', '\\']) {
+                return Err("Invalid transport host or authority");
+            }
+            let key = if self.kind == TransportKind::Grpc { "authority" } else { "host" };
+            value["settings"][key] = json!(host);
+        }
+        if self.kind == TransportKind::Grpc {
+            if self.path.is_some() {
+                return Err("gRPC uses serviceName, not path");
+            }
+            if let Some(service) = &self.service_name {
+                if service.len() > 4096 || service.contains('|') || service.chars().any(char::is_control)
+                    || (service.starts_with('/') && {
+                        let mut parts = service[1..].split('/');
+                        let count = parts.clone().count();
+                        count < 2 || parts.any(str::is_empty)
+                    }) {
+                    return Err("Invalid gRPC service name or absolute method path");
+                }
+                value["settings"]["serviceName"] = json!(service);
+            }
+        } else {
+            if self.service_name.is_some() {
+                return Err("Service name is only valid for gRPC");
+            }
+            if let Some(path) = &self.path {
+                if !path.starts_with('/') || path.len() > 4096 || path.chars().any(|c| c.is_control() || c.is_whitespace()) || path.contains('#') {
+                    return Err("HTTP transport path must begin with / and contain no whitespace, fragment or controls");
+                }
+                value["settings"]["path"] = json!(path);
+            }
+        }
+        Ok(value)
     }
 }
 
@@ -103,6 +206,8 @@ pub struct Outbound {
     pub server_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ss_method: Option<SsMethod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<Transport>,
 }
 
 impl Outbound {
@@ -116,6 +221,9 @@ impl Outbound {
         }
         if self.protocol != Protocol::Shadowsocks && self.ss_method.is_some() {
             return Err("Shadowsocks method is not applicable to this protocol");
+        }
+        if self.transport.is_some() && !self.protocol.supports_transport() {
+            return Err("This protocol does not accept a transport object");
         }
         let mut value = match self.protocol {
             Protocol::Direct => {
@@ -166,6 +274,9 @@ impl Outbound {
                 entry
             }
         };
+        if let Some(transport) = &self.transport {
+            value["transport"] = transport.native_json()?;
+        }
         if !self.name.is_empty() {
             value["name"] = json!(self.name);
         }
@@ -230,6 +341,27 @@ mod tests {
         assert_eq!(nodes.native_json()?, vec![json!({"tag":"local","protocol":"direct","name":"Direct connection"})]);
         nodes.remove("local");
         assert!(nodes.entries().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn transport_cross_layer_and_omission_rules() -> Result<(), &'static str> {
+        let mut node = Outbound { tag: "v".into(), protocol: Protocol::Vless, address: "example.com".into(),
+            port: "443".into(), ..Default::default() };
+        assert!(node.native_json()?.get("transport").is_none());
+        node.transport = Some(Transport { kind: TransportKind::Ws, path: Some("/ws".into()), host: Some("example.com".into()), ..Default::default() });
+        assert_eq!(node.native_json()?["transport"], json!({"type":"ws","settings":{"path":"/ws","host":"example.com"}}));
+        node.transport = Some(Transport { kind: TransportKind::Grpc, service_name: Some(String::new()), ..Default::default() });
+        assert_eq!(node.native_json()?["transport"]["settings"]["serviceName"], "");
+        node.transport = Some(Transport { kind: TransportKind::Grpc, ..Default::default() });
+        assert!(node.native_json()?["transport"].get("settings").is_none());
+        node.transport = Some(Transport { kind: TransportKind::Grpc, service_name: Some("/bad".into()), ..Default::default() });
+        assert!(node.native_json().is_err());
+        node.transport = Some(Transport::default());
+        for protocol in [Protocol::Socks, Protocol::Http, Protocol::Anytls, Protocol::Tuic, Protocol::Hysteria2] {
+            node.protocol = protocol;
+            assert!(node.native_json().is_err());
+        }
         Ok(())
     }
 

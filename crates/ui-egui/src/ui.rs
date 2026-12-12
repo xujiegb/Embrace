@@ -1,6 +1,6 @@
 use eframe::egui::{self, Align, Color32, Frame, RichText, Stroke, Ui};
 use embrace_model::config::{Draft, FIELDS, Kind, Section};
-use embrace_model::outbound::{Outbound, Protocol, SsMethod};
+use embrace_model::outbound::{Outbound, Protocol, SsMethod, Transport, TransportKind};
 use embrace_model::credentials::SessionCredentials;
 use embrace_model::group::{Group, GroupKind};
 use embrace_model::policy::PolicyPage;
@@ -309,6 +309,16 @@ impl Embrace {
         }
     }
 
+    fn optional_text(ui: &mut Ui, label: &str, value: &mut Option<String>, initial: &str) {
+        let mut explicit = value.is_some();
+        if ui.checkbox(&mut explicit, label).changed() {
+            *value = explicit.then(|| initial.to_owned());
+        }
+        if let Some(text) = value {
+            ui.text_edit_singleline(text);
+        }
+    }
+
     fn outbound_editor(&mut self, ui: &mut Ui) {
         let lang = self.state.language;
         ui.label(RichText::new(lang.text("Local outbound drafts", "本地出站草稿")).strong());
@@ -385,6 +395,9 @@ impl Embrace {
             if entry.protocol != Protocol::Shadowsocks {
                 entry.ss_method = None;
             }
+            if !entry.protocol.supports_transport() {
+                entry.transport = None;
+            }
             if !entry.protocol.requires_tls() {
                 entry.server_name.clear();
             }
@@ -405,6 +418,36 @@ impl Embrace {
                     ui.label(lang.text("TLS server name (optional)", "TLS 服务端名称（可选）"));
                     ui.text_edit_singleline(&mut entry.server_name);
                     ui.label(lang.text("Certificate verification is required.", "强制校验证书。"));
+                }
+            }
+            if entry.protocol.supports_transport() {
+                ui.separator();
+                ui.label(lang.text("Transport", "传输层"));
+                let mut explicit = entry.transport.is_some();
+                if ui.checkbox(&mut explicit, lang.text("Override transport (default TCP)", "显式传输层（默认 TCP）")).changed() {
+                    entry.transport = explicit.then(Transport::default);
+                }
+                if let Some(transport) = &mut entry.transport {
+                    let previous = transport.kind;
+                    egui::ComboBox::from_id_salt("transport-kind").selected_text(transport.kind.name()).show_ui(ui, |ui| {
+                        for kind in TransportKind::ALL {
+                            ui.selectable_value(&mut transport.kind, kind, kind.name());
+                        }
+                    });
+                    if previous != transport.kind {
+                        *transport = Transport { kind: transport.kind, ..Default::default() };
+                    }
+                    match transport.kind {
+                        TransportKind::Tcp => {}
+                        TransportKind::Ws | TransportKind::Httpupgrade => {
+                            Self::optional_text(ui, lang.text("Path (default /)", "路径（默认 /）"), &mut transport.path, "/");
+                            Self::optional_text(ui, lang.text("Host override", "覆盖 Host"), &mut transport.host, "");
+                        }
+                        TransportKind::Grpc => {
+                            Self::optional_text(ui, lang.text("Service name (default GunService)", "服务名（默认 GunService）"), &mut transport.service_name, "GunService");
+                            Self::optional_text(ui, lang.text("Authority override", "覆盖 Authority"), &mut transport.host, "");
+                        }
+                    }
                 }
             }
             let mut commit = false;
@@ -434,6 +477,9 @@ impl Embrace {
                 ui.push_id(("session-secret", tag.as_str()), |ui| {
                     ui.label(format!("{}: {}", lang.text("Session credential", "会话凭据"), tag));
                     ui.label(if entry.protocol.credential_key() == Some("uuid") { "UUID" } else { lang.text("Password", "密码") });
+                    if entry.ss_method.is_some_and(|method| method.key_bytes().is_some()) {
+                        ui.label(lang.text("SS-2022: standard Base64 keys; AES allows colon-separated key chains.", "SS-2022：标准 Base64 密钥；AES 支持冒号分隔键链。"));
+                    }
                     ui.add(egui::TextEdit::singleline(input).password(true).char_limit(4096));
                     if entry.protocol == Protocol::Tuic {
                         ui.label(lang.text("Optional password (empty is valid)", "可选密码（允许为空）"));

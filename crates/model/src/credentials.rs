@@ -2,7 +2,7 @@
 //! This is not an OS keychain or a memory-locking/zeroization mechanism.
 use std::collections::BTreeMap;
 use serde_json::{Value, json};
-use crate::{outbound::{Outbound, Protocol}, workspace::WorkspaceDraft};
+use crate::{outbound::{Outbound, Protocol, SsMethod}, workspace::WorkspaceDraft};
 
 struct BoundCredential {
     profile: Outbound,
@@ -34,6 +34,35 @@ fn valid_uuid(value: &str) -> bool {
     nonzero && nonmax
 }
 
+// Validate fixed-size standard Base64 without allocating decoded secret bytes.
+// The final sextet must have zero unused bits; both padded and unpadded encodings are accepted.
+fn valid_psk(segment: &str, bytes: usize) -> bool {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let encoded = segment.trim_end_matches('=');
+    let padding = segment.len() - encoded.len();
+    let symbols = (bytes * 8).div_ceil(6);
+    let expected_padding = (4 - symbols % 4) % 4;
+    if encoded.len() != symbols || (padding != 0 && padding != expected_padding) {
+        return false;
+    }
+    if !encoded.bytes().all(|byte| ALPHABET.contains(&byte)) {
+        return false;
+    }
+    let Some(last) = encoded.as_bytes().last().and_then(|byte| ALPHABET.iter().position(|item| item == byte)) else {
+        return false;
+    };
+    let unused = symbols * 6 - bytes * 8;
+    last & ((1 << unused) - 1) == 0
+}
+
+fn valid_ss2022(method: SsMethod, password: &str) -> bool {
+    let Some(bytes) = method.key_bytes() else { return true; };
+    if method == SsMethod::Blake3Chacha20 && password.contains(':') {
+        return false;
+    }
+    password.split(':').all(|segment| valid_psk(segment, bytes))
+}
+
 impl SessionCredentials {
     /// Bind credentials to exact metadata, not just an editable tag.
     /// A failed replacement does not alter the previous credential.
@@ -62,6 +91,10 @@ impl SessionCredentials {
         }
         if profile.protocol == Protocol::Hysteria2 && !value.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
             return Err("Hysteria 2 password must contain visible ASCII without spaces");
+        }
+        if let Some(method) = profile.ss_method
+            && !valid_ss2022(method, &value) {
+            return Err("Invalid SS-2022 Base64 key length, padding, or key chain");
         }
         self.entries.insert(profile.tag.clone(), BoundCredential { profile: profile.clone(), value, password });
         Ok(())
@@ -176,6 +209,33 @@ mod tests {
                 assert_eq!(session.materialize(&draft)?["outbound"][0]["settings"]["password"], primary);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ss2022_checks_exact_key_lengths_and_chain_shape() -> Result<(), String> {
+        let k16 = "AAAAAAAAAAAAAAAAAAAAAA";
+        let k32 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let mut node = profile(Protocol::Shadowsocks);
+        let mut session = SessionCredentials::default();
+        node.ss_method = Some(SsMethod::Blake3Aes128);
+        for key in [k16.to_owned(), format!("{k16}=="), format!("{k16}:{k16}==")] {
+            session.set(&node, key)?;
+        }
+        for key in [k32.to_owned(), format!("{k16}="), format!("{k16}:"), format!(":{k16}"),
+            format!("{}B", &k16[..21]), format!("_{}", &k16[1..]), format!("{k16}===")] {
+            assert!(session.set(&node, key).is_err());
+        }
+        node.ss_method = Some(SsMethod::Blake3Aes256);
+        session.set(&node, format!("{k32}=:{k32}"))?;
+        assert!(session.set(&node, k16.into()).is_err());
+        node.ss_method = Some(SsMethod::Blake3Chacha20);
+        session.set(&node, format!("{k32}="))?;
+        assert!(session.set(&node, format!("{k32}:{k32}")).is_err());
+        let mut draft = WorkspaceDraft::default();
+        draft.save_outbound(false, node)?;
+        assert_eq!(session.materialize(&draft)?["outbound"][0]["settings"]["password"], format!("{k32}="));
+        assert!(!draft.encode()?.contains(k32));
         Ok(())
     }
 
