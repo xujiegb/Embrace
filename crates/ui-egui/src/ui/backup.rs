@@ -188,7 +188,7 @@ pub(super) mod tests {
         Ok(())
     }
 
-    fn frame(ctx: &Context, app: &mut Embrace, events: Vec<Event>) -> FullOutput {
+    pub(in crate::ui) fn frame(ctx: &Context, app: &mut Embrace, events: Vec<Event>) -> FullOutput {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -203,6 +203,11 @@ pub(super) mod tests {
     }
 
     pub(in crate::ui) fn click(ctx: &Context, app: &mut Embrace, label: &str) -> FullOutput {
+        let release = press(ctx, app, label);
+        frame(ctx, app, vec![release])
+    }
+
+    pub(in crate::ui) fn press(ctx: &Context, app: &mut Embrace, label: &str) -> Event {
         frame(ctx, app, vec![]);
         let output = frame(ctx, app, vec![]);
         let pos = output
@@ -222,7 +227,7 @@ pub(super) mod tests {
             modifiers: Default::default(),
         };
         frame(ctx, app, vec![Event::PointerMoved(pos), button(true)]);
-        frame(ctx, app, vec![button(false)])
+        button(false)
     }
 
     #[test]

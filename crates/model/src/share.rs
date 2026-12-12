@@ -362,27 +362,62 @@ impl Batch {
     pub fn len(&self) -> usize { self.entries.len() }
     pub fn is_empty(&self) -> bool { self.entries.is_empty() }
 
-    /// Commit metadata and staged session credentials only after the entire batch
-    /// passes validation against the current workspace. Existing tags are untouched.
-    pub fn commit(self, draft: &mut WorkspaceDraft, credentials: &mut SessionCredentials) -> Result<usize, String> {
-        let mut used: BTreeSet<String> = draft.outbounds.entries().iter().map(|p| p.tag.clone())
-            .chain(draft.groups().iter().map(|g| g.tag.clone()))
-            .chain(draft.endpoints().iter().map(|e| e.tag.clone())).collect();
-        let count = self.entries.len();
+    /// Resolve tags once against the entire workspace namespace, without changing it.
+    pub fn review(self, draft: &WorkspaceDraft) -> Result<ReviewedBatch, String> {
+        let used: BTreeSet<&str> = draft.outbounds.entries().iter().map(|p| p.tag.as_str())
+            .chain(draft.groups().iter().map(|g| g.tag.as_str()))
+            .chain(draft.endpoints().iter().map(|e| e.tag.as_str())).collect();
         let mut index = 0u64;
-        let mut profiles = Vec::with_capacity(count);
+        let mut profiles = Vec::with_capacity(self.len());
         let mut staged = SessionCredentials::default();
         for Imported { mut profile, primary, password, short_id } in self.entries {
+            // The index only advances, so tags within this batch are already distinct.
             loop {
                 index = index.checked_add(1).ok_or("Import tag space exhausted")?;
                 let tag = format!("import-{index}");
-                if used.insert(tag.clone()) { profile.tag = tag; break; }
+                if !used.contains(tag.as_str()) { profile.tag = tag; break; }
             }
             staged.set_with_options(&profile, primary, password, short_id)?;
             profiles.push(profile);
         }
-        draft.append_outbounds(profiles)?;
-        credentials.merge_imported(staged);
+        Ok(ReviewedBatch { profiles, staged })
+    }
+
+    pub fn commit(self, draft: &mut WorkspaceDraft, credentials: &mut SessionCredentials) -> Result<usize, String> {
+        self.review(draft)?.commit(draft, credentials)
+    }
+}
+
+/// Immutable, single-use import plan. Never expose credentials or free-form link fields to the UI.
+pub struct ReviewedBatch {
+    profiles: Vec<Outbound>,
+    staged: SessionCredentials,
+}
+
+/// Only generated tags, known protocol variants and validated server fields.
+pub struct PreviewRow<'a> {
+    pub tag: &'a str,
+    pub protocol: Protocol,
+    pub address: &'a str,
+    pub port: &'a str,
+}
+
+impl ReviewedBatch {
+    pub fn rows(&self) -> impl ExactSizeIterator<Item = PreviewRow<'_>> {
+        self.profiles.iter().map(|p| PreviewRow {
+            tag: &p.tag,
+            protocol: p.protocol,
+            address: &p.address,
+            port: &p.port,
+        })
+    }
+
+    /// Revalidate the exact reviewed tags at append time. A new collision rejects
+    /// the entire batch rather than changing a tag or replacing a credential.
+    pub fn commit(self, draft: &mut WorkspaceDraft, credentials: &mut SessionCredentials) -> Result<usize, String> {
+        let count = self.profiles.len();
+        draft.append_outbounds(self.profiles)?;
+        credentials.merge_imported(self.staged);
         Ok(count)
     }
 }
@@ -460,6 +495,48 @@ mod tests {
         let error = Batch::parse(&format!("{raw}\ntrojan://private-fixture@example.org:443?security=tls&unknown=secret")).err().ok_or("Expected rejection")?;
         assert!(!error.contains("private-fixture") && !error.contains("secret"));
         assert_eq!(draft.encode()?, backup);
+        Ok(())
+    }
+
+    #[test]
+    fn review_reserves_tags_across_all_kinds_without_mutating_the_draft() -> Result<(), String> {
+        let mut draft = WorkspaceDraft::default();
+        draft.save_outbound(false, Outbound { tag: "import-1".into(), ..Default::default() })?;
+        draft.save_group(false, crate::group::Group {
+            tag: "import-3".into(), members: vec!["import-1".into()], ..Default::default()
+        })?;
+        let mut endpoint = crate::endpoint::tests::fixture();
+        endpoint.tag = "import-4".into();
+        draft.save_endpoint(false, endpoint)?;
+        let before = draft.encode()?;
+        let links = "hy2://first@example.org:443#Name\ntrojan://second@[2001:db8::1]:8443?security=tls";
+        let review = Batch::parse(&encode(links))?.review(&draft)?;
+        let rows: Vec<_> = review.rows().map(|r| (r.tag, r.protocol, r.address, r.port)).collect();
+        assert_eq!(rows, [
+            ("import-2", Protocol::Hysteria2, "example.org", "443"),
+            ("import-5", Protocol::Trojan, "2001:db8::1", "8443"),
+        ]);
+        assert_eq!(draft.encode()?, before);
+        let mut session = SessionCredentials::default();
+        assert_eq!(review.commit(&mut draft, &mut session)?, 2);
+        let added = &draft.outbounds.entries()[1..];
+        assert_eq!(added.iter().map(|p| p.tag.as_str()).collect::<Vec<_>>(), ["import-2", "import-5"]);
+        assert!(added.iter().all(|p| session.ready(p)));
+        Ok(())
+    }
+
+    #[test]
+    fn late_collision_cannot_retag_or_overwrite_an_existing_credential() -> Result<(), String> {
+        let mut draft = WorkspaceDraft::default();
+        let mut session = SessionCredentials::default();
+        let link = "hy2://incoming@example.org:443";
+        let review = Batch::parse(&format!("{link}\n{link}"))?.review(&draft)?;
+        Batch::parse("hy2://old@example.org:443\nhy2://keep@example.org:443")?.commit(&mut draft, &mut session)?;
+        draft.remove_outbound("import-1")?;
+        session.remove("import-1");
+        let before = session.materialize(&draft)?;
+        assert!(review.commit(&mut draft, &mut session).is_err());
+        assert_eq!(session.materialize(&draft)?, before);
         Ok(())
     }
 
